@@ -1,0 +1,4 @@
+# build.sh applies these patches with git apply, and bash needs LF scripts: LF on every checkout, also on Windows
+# clones with core.autocrlf=true.
+*.patch text eol=lf
+*.sh text eol=lf

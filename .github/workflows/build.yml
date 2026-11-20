@@ -1,0 +1,149 @@
+# Windows build of the proof-of-concept port: the same steps as a local build (build.sh with PGO off,
+# build_dlss.sh, fetch_xess.sh, package.sh) on a GitHub runner. Runs by hand (Actions > Build > Run workflow)
+# and for version tags (v0.0.1, ...), which also publish the zip as a GitHub release. Needs no secrets: the
+# submodules, NVIDIA's DLSS SDK and Intel's XeSS SDK are public, and the release uses the job's own token.
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write  # the release for a tag
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_MAXSIZE: 2G
+      # build.sh calls cmake itself: CMake takes the compiler launcher from the environment.
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      DLSS_SDK_TAG: v310.9.16  # NVIDIA's DLSS SDK: bridge headers/lib and nvngx_dlss(g).dll
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # The FSR-Vulkan patches are LF and git apply needs the submodule's files LF too: the Windows runner's
+      # core.autocrlf=true checks them out CRLF ("patch does not apply"). Only that submodule.
+      - name: FSR-Vulkan submodule with LF line endings
+        shell: bash
+        run: |
+          git -C gpu/third_party/fsr-vulkan config core.longpaths true
+          git -C gpu/third_party/fsr-vulkan config core.autocrlf false
+          git -C gpu/third_party/fsr-vulkan rm --cached -r -q .
+          git -C gpu/third_party/fsr-vulkan reset --hard -q
+
+      # The runner's own MSYS2 in C:\msys64, where msys2-env.sh and build_dlss.sh look.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          release: false
+          path-type: inherit  # package.sh uses powershell
+          update: true
+          install: >-
+            git patch
+            mingw-w64-clang-x86_64-toolchain mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf mingw-w64-clang-x86_64-python mingw-w64-clang-x86_64-ccache
+            mingw-w64-clang-x86_64-vulkan-headers mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-vulkan-memory-allocator mingw-w64-clang-x86_64-glslang
+            mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-fmt mingw-w64-clang-x86_64-boost
+            mingw-w64-clang-x86_64-robin-map mingw-w64-clang-x86_64-xxhash mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-zydis mingw-w64-clang-x86_64-spirv-tools mingw-w64-clang-x86_64-spirv-headers
+            mingw-w64-clang-x86_64-spirv-cross mingw-w64-clang-x86_64-protobuf mingw-w64-clang-x86_64-openssl
+            mingw-w64-clang-x86_64-zlib mingw-w64-clang-x86_64-miniupnpc mingw-w64-clang-x86_64-nlohmann-json
+
+      # A python.org-style Windows Python for PyInstaller (package.sh: WINPYTHON).
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.13'
+
+      - name: Compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: ccache-${{ runner.os }}-
+
+      - name: Build the port
+        shell: msys2 {0}
+        env:
+          BB_PGO: 'off'  # no profile for this game: a plain -O2 build
+        run: |
+          ccache -z
+          bash build.sh
+          ccache -s
+
+      - name: DLSS SDK
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: 1  # Git Bash would turn the /include/ patterns into Windows paths
+        run: |
+          git clone --depth 1 --branch "$DLSS_SDK_TAG" --filter=blob:none --sparse \
+              https://github.com/NVIDIA/DLSS.git dlss-sdk
+          git -C dlss-sdk sparse-checkout set --no-cone /include/ /lib/Windows_x86_64/x64/ \
+              /lib/Windows_x86_64/rel/nvngx_dlss.dll /lib/Windows_x86_64/rel/nvngx_dlssg.dll /LICENSE.txt
+
+      - name: Build the DLSS bridge
+        shell: msys2 {0}
+        run: |
+          # The Visual Studio on this image (17 = 2022, 18 = 2026), named as CMake lists it.
+          export CMAKE_EXE="/c/Program Files/CMake/bin/cmake.exe"
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          version=$("$vswhere" -latest -property installationVersion | tr -d '\r')
+          export DLSS_GENERATOR=$("$CMAKE_EXE" --help | grep -o "Visual Studio ${version%%.*} [0-9]\{4\}" | head -1)
+          echo "Generator: $DLSS_GENERATOR"
+          [[ -n $DLSS_GENERATOR ]]
+          unset CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+          DLSS_SDK_ROOT="$(cygpath -u "$GITHUB_WORKSPACE")/dlss-sdk" bash packaging/windows/build_dlss.sh
+
+      - name: Intel XeSS runtime
+        shell: msys2 {0}
+        # libxess.dll and its license from Intel's SDK release (checksum checked); package.sh
+        # ships them when present, and the launcher offers XeSS only with the DLL.
+        run: bash packaging/windows/fetch_xess.sh
+
+      - name: Package
+        shell: msys2 {0}
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: |
+          export WINPYTHON="$(cygpath -u "$PYTHON_PATH")"
+          bash packaging/windows/package.sh
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: jojo-eoh-pc-poc-windows-${{ github.ref_name }}-${{ github.run_number }}
+          path: out/stage/ps4port-windows
+          retention-days: 14
+
+      - name: Release (version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="jojo-eoh-pc-poc-$GITHUB_REF_NAME-windows.zip"
+          cp dist/ps4port-windows.zip "$zip"
+          # The changelog: docs/releases/<tag>.md when there is one, else the generic note.
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          if [[ ! -f $notes ]]; then
+              notes=release-notes.md
+              cat > "$notes" <<'NOTES'
+          **Proof of concept only.** A PC port runtime for JoJo's Bizarre Adventure: Eyes of Heaven (PS4, CUSA04909 EU 1.00). It is not maintained and has no support; it is published for someone else to pick up and continue.
+
+          No game files are included: you need your own legally dumped copy of the game. See the README for what works and the known problems.
+          NOTES
+          fi
+          gh release create "$GITHUB_REF_NAME" "$zip" --title "$GITHUB_REF_NAME (proof of concept)" \
+              --notes-file "$notes"

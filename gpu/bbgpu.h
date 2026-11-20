@@ -1,0 +1,107 @@
+/* C interface of the GPU library (gpu/): shadPS4's Liverpool/Vulkan video core,
+ * GnmDriver, VideoOut and kernel event queues, adapted to the native loader. */
+#ifndef BBGPU_H
+#define BBGPU_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct {
+    const char *title;          /* window title */
+    const char *serial;         /* CUSA id, names the pipeline cache */
+    const char *user_dir;       /* pipeline cache/logs directory */
+    uint32_t sdk_version;       /* from the eboot's procparam */
+    uint32_t psf_attributes;    /* param.sfo ATTRIBUTE */
+    int32_t width, height;      /* initial window size */
+} BbGpuConfig;
+/* Registers kernel event queues (needed with or without graphics). */
+void bbgpu_register_kernel(void);
+/* Co-op: the game folder and param.sfo identity for the network and PSN libraries. */
+void bbnet_configure(const char *app0, const char *serial, const char *title, const char *app_ver);
+/* Creates window, Vulkan device, presenter and GPU command processor. */
+int bbgpu_init(const BbGpuConfig *config);
+/* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */
+uintptr_t bbgpu_resolve(const char *scoped_nid);
+/* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */
+int bbgpu_handle_fault(void *ucontext, void *address);
+/* BB_WRITE_LOG=1: prints the logged GPU-side writes to guest memory near the fault. */
+void bbgpu_dump_guest_writes(void *ucontext);
+/* U3's heap frees the block whose data this is (header at address-0x10): noted for the GPU's
+ * read-backs, which leave the heap's own bytes in free blocks alone. Lock-free, any thread. */
+void bbgpu_note_guest_free(uintptr_t address, uint64_t size);
+/* Keyboard text entry through the game window (IME dialog). begin returns 0 when
+ * no window exists; poll returns 0 typing, 1 confirmed, 2 cancelled (UTF-8 text). */
+int bbgpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
+int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
+/* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
+int bbgpu_overlay_captures_input(void);
+/* The game's save list (sceSaveDataDialog list mode), shown by the overlay (ported from BilalReloaded's port, PR #349
+ * by the-best-is-best). begin: `count` UTF-8 labels (a line break between lines), pictures (PNG paths, NULL = none), the
+ * focused entry, and the first entry that can be deleted (-1 none); 0 when no window can show it. sections (NULL =
+ * none): a heading drawn above an entry (NULL or "" = none), starting a group. An entry's first line is its name
+ * (drawn brighter), the lines after it its details. poll: -1 still open, -2 cancelled, <= -3 delete entry -3 - n
+ * (the list is closed: begin again), else the chosen entry. cancel: the game closed the dialog. */
+int bbgpu_choice_begin(const char *title, const char *const *labels, const char *const *pictures,
+                       const char *const *sections, int count, int focus, int deletable_from);
+int bbgpu_choice_poll(void);
+void bbgpu_choice_cancel(void);
+/* Save pictures (bbport_thumbnail.cpp): writes the last picture of the game in play to `path` as PNG; 1 written,
+ * 2 waits for play to go on (written later), 0 none. pause: Options was pressed (a save made from that menu gets
+ * the picture from before it). */
+int bbgpu_thumbnail_save(const char *path);
+void bbgpu_thumbnail_pause(void);
+/* runtime_checkpoint.c: a jump to a checkpoint, like a load for the save pictures. */
+void bbgpu_thumbnail_jump(void);
+/* runtime_services.c: a save picked in the pause menu's Save game list (a save by hand: it gets a picture). */
+void bbgpu_thumbnail_by_hand(void);
+/* 1 while the full-screen shader preparation page shows (the game runs behind it). */
+int bbgpu_preparation_screen(void);
+/* 1 once after the game's window came back from the background while it was in gameplay (BB_PAUSE_ON_FOCUS_LOST=1;
+ * the game stood still meanwhile): runtime_pad.c opens the game's pause menu then. */
+int bbgpu_take_back_request(void);
+/* The game reads the controller: the frame start of the low latency mode (NVIDIA Reflex / AMD
+ * Anti-Lag 2, BB_LOW_LATENCY), which may sleep there until the GPU is ready for the next frame. */
+void bbgpu_input_sample(void);
+/* The shader cache's last writes, before the process ends without destructors (runtime_quit). */
+void bbgpu_prepare_exit(void);
+/* Button prompts (button_prompts.cpp), the device used last: 0 keyboard or mouse (pictures of the
+ * bound keys), 1 a PlayStation controller (the game's own buttons), 2 an Xbox or other controller
+ * (Xbox buttons). */
+void bbgpu_prompts_controller(int device);
+/* Mouse controls: look=1 captures the cursor while the game window has the focus (relative
+ * mode). sample returns the motion (pixels) and wheel steps since the last call and the held
+ * buttons (1 left, 2 right, 4 middle, 8 X1, 16 X2); 1 while the cursor is captured. */
+void bbgpu_mouse_configure(int look);
+/* Heading (degrees, about the vertical axis) of the camera the game last rendered with and how old
+ * it is; 0 before the first frame with a known camera. */
+int bbgpu_camera_yaw(float *yaw_degrees, double *age_seconds);
+int bbgpu_mouse_sample(float *dx, float *dy, uint32_t *buttons, int *wheel);
+/* Mouse look (src/runtime_mouselook.c): the motion (pixels) since the last take, for a camera hook taking it
+ * when the game updates its camera; motion older than 250 ms is dropped. 1 while the cursor is captured. */
+int bbgpu_mouse_take_look(float *dx, float *dy);
+/* The game window is in front (Windows; 1 without a window): the controller is read only then. */
+int bbgpu_window_foreground(void);
+/* The mouse in the game menus (src/runtime_menumouse.c, by antikmewzik): open=1 while a menu is on screen (the cursor is
+ * given back and shown, mouse look's capture waits); the cursor's look: 0 the arrow, 1 over something that answers a
+ * click (the hand), 2 the left button held. */
+void bbgpu_menu_cursor(int open);
+void bbgpu_set_cursor(int state);
+/* 1 when the last frame filled the window (a widened gameplay frame: its 16:9 layout stretched), 0 when shown at 16:9. */
+int bbgpu_frame_fills_window(void);
+/* 1 while the Enter of an Alt+Enter (window <-> fullscreen) is still held: the game must not see it. */
+int bbgpu_window_enter_swallowed(void);
+/* In-game trophy notice (the overlay draws it for a few seconds, one at a time): grade 1 platinum,
+ * 2 gold, 3 silver, 4 bronze; png is the trophy's icon (a PNG file) or empty. */
+void bbgpu_trophy_notify(int grade, const char *game, const char *name, const void *png, uint64_t png_size);
+/* The player is aiming (called while the aiming camera runs): BB_DOF=aim leaves out the game's
+ * depth of field until shortly after the last call. */
+void bbgpu_note_aiming(void);
+/* Number of symbols registered by the vendored libraries (diagnostics). */
+unsigned bbgpu_symbol_count(void);
+/* Set by the host before bbgpu_init: prints every thread's stack (the GPU stall report calls it
+ * once, so a deadlock between the port's threads shows where each one waits). */
+extern void (*bbgpu_thread_stack_dump)(const char *reason);
+#ifdef __cplusplus
+}
+#endif
+#endif
