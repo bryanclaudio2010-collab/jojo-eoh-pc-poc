@@ -1,23 +1,15 @@
-/* libSceAudioOut on SDL3 audio streams. sceAudioOutOutput returns once per
- * buffer period on a steady clock, like PS4 hardware: FMOD's output thread
- * reads 256-frame slots out of its mixer's 512-frame ring, and returning in
- * bursts (whenever the device pulls a quantum) lets it overtake the mixer and
- * play stale halves - a click every 10.7 ms. The lowest SDL queue level of
- * each window is steered to two buffers (silence prefill on underrun, ±3%
- * cadence corrections), which also absorbs device clock drift. Without an audio device (headless runs, BB_AUDIO=none)
- * ports only follow the clock. */
+/* PS4 AudioOut compatibility. Producers see a monotonic buffer clock, while
+ * the SDL device thread pulls from one shared mixer on the hardware clock. */
 #define _GNU_SOURCE
 #include "runtime.h"
-#include "gpu/bbgpu.h"
+#include "runtime_audio_backend.h"
+
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 #include <time.h>
-#include <stdarg.h>
-#include <SDL3/SDL.h>
 
-#define PORTS 25
 #define ERR_NOT_OPENED ((int32_t)0x80260001)
 #define ERR_INVALID_PORT ((int32_t)0x80260003)
 #define ERR_INVALID_POINTER ((int32_t)0x80260004)
@@ -27,410 +19,361 @@
 #define ERR_INVALID_FREQ ((int32_t)0x80260008)
 #define ERR_INVALID_VOLUME ((int32_t)0x80260009)
 #define ERR_INVALID_TYPE ((int32_t)0x8026000A)
+#define ERR_OUT_OF_MEMORY ((int32_t)0x8026000D)
 #define ERR_ALREADY_INIT ((int32_t)0x8026000E)
 #define ERR_NOT_INIT ((int32_t)0x8026000F)
+#define ERR_INVALID_MIXLEVEL ((int32_t)0x80260014)
 #define VOLUME_0DB 32768
 
 typedef struct {
-    int used, type, channels, is_float, frames, sample_bytes, std_layout;
-    int out_channels; /* 8-channel ports: channels sent to SDL (2, 6 or 8); the game's mix is folded here */
-    int32_t volume[8];
-    SDL_AudioStream *stream;
-    uint64_t next_deadline_ns; /* next return of sceAudioOutOutput */
-    int64_t adjust_ns; int window_min, window_count; /* queue level control */
-    uint64_t last_output_us;
-    pthread_mutex_t lock;
-    FILE *dump;                     /* BB_AUDIO_DUMP: raw converted PCM per port */
-    int stats;
-    uint64_t stat_start_ns, stat_last_ns, stat_max_gap_ns; /* BB_AUDIO_STATS */
-    unsigned stat_starved, stat_buffers; int stat_min_queued;
+    int32_t handle;
+    int type, pad_level;
+    unsigned generation, frames, min_depth, window_count;
+    AudioInput input;
+    uint64_t next_deadline_ns, last_output_us;
+    int64_t adjustment_ns;
+    FILE *dump;
 } Port;
-typedef struct { uint16_t output; uint8_t channel, reserved; int16_t volume; uint16_t reroute; uint64_t flag, reserved64[2]; } PortState;
-_Static_assert(sizeof(PortState)==32,"AudioOut port state layout");
 
-static pthread_mutex_t table_lock=PTHREAD_MUTEX_INITIALIZER;
-static Port ports[PORTS];
-static int initialized, sdl_ready=-1;
-static size_t buffers_out, ports_opened;
+typedef struct {
+    uint16_t output;
+    uint8_t channel, reserved;
+    int16_t volume;
+    uint16_t reroute;
+    uint64_t flag, reserved64[2];
+} PortState;
+typedef struct { int32_t handle; const void *data; } OutputParam;
+_Static_assert(sizeof(PortState) == 32, "AudioOut port state layout");
+_Static_assert(sizeof(OutputParam) == 16, "AudioOut batch entry layout");
 
-static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
+static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+static AudioMixer mixer;
+static Port ports[AUDIO_PORTS];
+static bool initialized;
+static atomic_size_t ports_opened, buffers_out;
+
+static uint64_t monotonic_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
 static void sleep_until(uint64_t deadline) {
 #ifdef _WIN32
-    /* winpthreads' clock_nanosleep only takes CLOCK_REALTIME (EINVAL otherwise). */
-    for (uint64_t now=now_ns(); now<deadline; now=now_ns()) compat_sleep_ns(deadline-now);
+    for (uint64_t now = monotonic_ns(); now < deadline; now = monotonic_ns())
+        compat_sleep_ns(deadline - now);
 #else
-    struct timespec t={(time_t)(deadline/1000000000u),(long)(deadline%1000000000u)};
-    while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL)) {}
+    struct timespec date = {(time_t)(deadline / 1000000000), (long)(deadline % 1000000000)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &date, NULL)) {}
 #endif
 }
-/* One Runtime line, flushed so it keeps its place between the stdout and stderr lines of the log. */
-static void audio_note(const char *format, ...) __attribute__((format(printf,1,2)));
-static void audio_note(const char *format, ...) {
-    va_list args;
-    va_start(args,format);
-    vprintf(format,args);
-    va_end(args);
-    fflush(stdout);
-}
-static pthread_mutex_t sdl_lock=PTHREAD_MUTEX_INITIALIZER; /* device queries vs. the driver switch; after table_lock */
-/* From drakolordx7's change in the upstream port (a50d3ff8, PR #392): the speaker layout the games are told
- * (sceAudioOutGetPortState: channel) and that 8-channel ports are mixed down to here: 2, 6 (5.1) or 8 (7.1).
- * BB_SPEAKERS = auto (the default output device's channel count; Windows' speaker setup picks it), stereo/2,
- * 5.1/6, 7.1/8. A device that reports no channels (WASAPI cannot read the format of some sound cards) counts
- * as stereo. */
-static int speaker_count(void) {
-    static int count;
-    pthread_mutex_lock(&sdl_lock);
-    if (count) { int known=count; pthread_mutex_unlock(&sdl_lock); return known; }
-    const char *mode=getenv("BB_SPEAKERS");
-    int device=0, queried=0;
-    if (mode && (!strcmp(mode,"2") || !strcmp(mode,"stereo"))) count=2;
-    else if (mode && (!strcmp(mode,"6") || !strcmp(mode,"5.1"))) count=6;
-    else if (mode && (!strcmp(mode,"8") || !strcmp(mode,"7.1"))) count=8;
-    else {
-        SDL_AudioSpec spec={0};
-        queried=1;
-        if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,NULL)) device=spec.channels;
-        count = device>=8 ? 8 : device>=6 ? 6 : 2;
-    }
-    audio_note("Runtime: speakers %s (output device %d channels): the game is told %d channels\n",
-               mode && *mode ? mode : "auto",device,count);
-    if (queried && device<=0)
-        audio_note("Runtime: speakers: the output device reports 0 channels (%s); treating it as stereo\n",
-                   SDL_GetError()[0] ? SDL_GetError() : "format unknown");
-    int known=count;
-    pthread_mutex_unlock(&sdl_lock);
-    return known;
-}
-static int explicit_driver; /* SDL_AUDIO_DRIVER or BB_AUDIO names the backend: never switch away from it */
-static int sdl_audio(void) {
-    if (sdl_ready<0) {
-        const char *mode=getenv("BB_AUDIO"), *hint=SDL_GetHint(SDL_HINT_AUDIO_DRIVER);
-        explicit_driver=(hint && *hint) || (mode && *mode && strcmp(mode,"none"));
-        sdl_ready = (!mode || strcmp(mode,"none")) && SDL_InitSubSystem(SDL_INIT_AUDIO);
-        audio_note("Runtime: audio backend %s\n", sdl_ready ? SDL_GetCurrentAudioDriver() : "timer (silent)");
-    }
-    return sdl_ready;
-}
-static SDL_AudioStream *open_with(const SDL_AudioSpec *device, const SDL_AudioSpec *input) {
-    SDL_AudioStream *stream=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,device,NULL,NULL);
-    /* The game's samples keep their own format; SDL converts them to what the device took. */
-    if (stream && device!=input && !SDL_SetAudioStreamFormat(stream,input,NULL)) {
-        SDL_DestroyAudioStream(stream);
-        return NULL;
-    }
-    return stream;
-}
-static const char *format_name(SDL_AudioFormat f) { return f==SDL_AUDIO_F32 ? "float" : "S16"; }
-/* The requested format first, then plain stereo S16 at 48000 and 44100 Hz. Once a plain format
- * worked, later ports start with it. Needs table_lock. */
-static SDL_AudioStream *open_formats(int id, const SDL_AudioSpec *want, int *plain) {
-    static const SDL_AudioSpec plains[2]={{SDL_AUDIO_S16,2,48000},{SDL_AUDIO_S16,2,44100}};
-    SDL_AudioStream *stream;
-    if (*plain<0) {
-        if ((stream=open_with(want,want))) return stream;
-        audio_note("Runtime: audio port %d: SDL could not open the device as %d ch %s %d Hz (%s)\n",
-                   id,want->channels,format_name(want->format),want->freq,SDL_GetError());
-    }
-    for (int i=*plain<0 ? 0 : *plain;i<2;++i) {
-        if ((stream=open_with(&plains[i],want))) {
-            *plain=i;
-            audio_note("Runtime: audio port %d: opened the device as stereo S16 %d Hz instead (SDL converts the game's audio)\n",
-                       id,plains[i].freq);
-            return stream;
-        }
-        audio_note("Runtime: audio port %d: SDL could not open the device as stereo S16 %d Hz either (%s)\n",
-                   id,plains[i].freq,SDL_GetError());
-    }
-    return NULL;
-}
-/* Opens the stream of a new port: requested format, plain formats, then (once per process, when
- * the user did not pick a backend) SDL's DirectSound driver in place of WASAPI. SDL3 has no winmm
- * driver. NULL means the port runs on the timer sink. Needs table_lock. */
-static SDL_AudioStream *open_stream(int id, const SDL_AudioSpec *want) {
-    static int plain=-1, switched;
-    SDL_AudioStream *stream=open_formats(id,want,&plain);
-    const char *driver=SDL_GetCurrentAudioDriver();
-    if (stream || switched || explicit_driver || !driver || strcmp(driver,"wasapi")) return stream;
-    for (int i=0;i<PORTS;++i) if (ports[i].stream) {
-        audio_note("Runtime: audio port %d: WASAPI failed, but port %d is playing on it; keeping the driver\n",id,i);
-        return NULL;
-    }
-    /* Quitting SDL audio drops every stream and device, which is why no other port may hold one. */
-    switched=1;
-    audio_note("Runtime: audio port %d: WASAPI failed; switching SDL audio to the directsound driver\n",id);
-    pthread_mutex_lock(&sdl_lock);
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    SDL_SetHint(SDL_HINT_AUDIO_DRIVER,"directsound");
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        audio_note("Runtime: audio: the directsound driver failed to start (%s); back to the default driver\n",SDL_GetError());
-        SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
-        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            audio_note("Runtime: audio: SDL audio can not be restarted (%s); audio is silent\n",SDL_GetError());
-            sdl_ready=0;
-        }
-    } else audio_note("Runtime: audio backend %s (directsound replaces wasapi for every port from now on)\n",SDL_GetCurrentAudioDriver());
-    pthread_mutex_unlock(&sdl_lock);
-    if (!sdl_ready) return NULL;
-    plain=-1;
-    stream=open_formats(id,want,&plain);
-    if (stream) audio_note("Runtime: audio port %d: sound works on the directsound driver\n",id);
-    return stream;
-}
-static int port_range(int type, int *first, int *last) {
+
+static bool port_range(int type, int *first, int *last) {
     switch (type) {
-    case 0: *first=0; *last=7; return 1;      /* main */
-    case 1: *first=8; *last=8; return 1;      /* bgm */
-    case 2: *first=9; *last=12; return 1;     /* voice */
-    case 3: *first=13; *last=16; return 1;    /* personal */
-    case 4: *first=17; *last=20; return 1;    /* pad speaker */
-    case 126: *first=21; *last=22; return 1;  /* audio3d */
-    case 127: *first=23; *last=24; return 1;  /* aux */
-    default: return 0;
+    case 0: *first = 0; *last = 7; return true;      /* main */
+    case 1: *first = 8; *last = 8; return true;      /* BGM */
+    case 2: *first = 9; *last = 12; return true;     /* voice */
+    case 3: *first = 13; *last = 16; return true;    /* personal */
+    case 4: *first = 17; *last = 20; return true;    /* controller speaker */
+    case 126: *first = 21; *last = 22; return true;  /* audio3d */
+    case 127: *first = 23; *last = 24; return true;  /* aux */
+    default: return false;
     }
 }
-static Port *port_of(int32_t handle, int32_t *error) {
-    int id=handle & 0xff;
-    if ((handle & 0x3f000000)!=0x20000000 || id>=PORTS) { *error=ERR_INVALID_PORT; return NULL; }
-    if (!ports[id].used) { *error=ERR_NOT_OPENED; return NULL; }
-    return &ports[id];
+
+/* Callers hold table_lock throughout their access to a port. */
+static Port *find_port(int32_t handle, int32_t *error) {
+    unsigned index = (unsigned)handle & 0xff;
+    if (((unsigned)handle & 0xe0000000) != 0x20000000 || index >= AUDIO_PORTS) {
+        *error = ERR_INVALID_PORT;
+        return NULL;
+    }
+    Port *port = &ports[index];
+    if (!port->handle || port->handle != handle) {
+        *error = ERR_NOT_OPENED;
+        return NULL;
+    }
+    return port;
+}
+
+static void audio_shutdown(void) {
+    /* Join the audio and supervisor threads before releasing port storage. */
+    pthread_mutex_lock(&table_lock);
+    audio_backend_stop();
+    for (unsigned i = 0; i < AUDIO_PORTS; ++i) {
+        Port *port = &ports[i];
+        if (port->dump) fclose(port->dump);
+        port->dump = NULL;
+        port->handle = 0;
+        audio_voice_close(&mixer, i);
+    }
+    pthread_mutex_unlock(&table_lock);
 }
 
 static ABI int32_t audio_init(void) {
     pthread_mutex_lock(&table_lock);
-    int32_t r=initialized ? ERR_ALREADY_INIT : 0;
-    initialized=1;
+    if (initialized) {
+        pthread_mutex_unlock(&table_lock);
+        return ERR_ALREADY_INIT;
+    }
+    audio_backend_start(&mixer, getenv("BB_AUDIO"), getenv("BB_AUDIO_STATS") != NULL);
+    atexit(audio_shutdown);
+    initialized = true;
     pthread_mutex_unlock(&table_lock);
-    return r;
-}
-static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_t length, uint32_t freq, uint32_t param) {
-    (void)user; (void)index;
-    if (!initialized) return ERR_NOT_INIT;
-    if (!length || length>2048 || (length & 0xff)) return ERR_INVALID_SIZE;
-    if (freq!=48000) return ERR_INVALID_FREQ;
-    uint32_t format=param & 0xff;
-    if (format>7) return ERR_INVALID_FORMAT;
-    int first, last;
-    if (!port_range(type,&first,&last)) return ERR_INVALID_TYPE;
-    static const int channels[8]={1,2,8,1,2,8,8,8};
-    pthread_mutex_lock(&table_lock);
-    int id=-1;
-    for (int i=first;i<=last;++i) if (!ports[i].used) { id=i; break; }
-    if (id<0) { pthread_mutex_unlock(&table_lock); return ERR_PORT_FULL; }
-    Port *p=&ports[id];
-    memset(p,0,sizeof(*p));
-    pthread_mutex_init(&p->lock,NULL);
-    p->used=1; p->type=type; p->channels=channels[format]; p->is_float=format>=3 && format!=6;
-    p->sample_bytes=p->is_float ? 4 : 2; p->frames=(int)length; p->std_layout=format>=6;
-    for (int c=0;c<8;++c) p->volume[c]=VOLUME_0DB;
-    if (sdl_audio()) {
-        /* The game mixes for the layout it is told (speaker_count). A stereo-only mix leaves the surround
-           channels empty: SDL's own 7.1 to stereo downmix scales the front pair by about 0.3 (far too quiet),
-           so fewer speakers than 7.1 are folded here instead. */
-        p->out_channels = p->channels==8 ? speaker_count() : p->channels;
-        SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16, p->out_channels, 48000};
-        p->stream=open_stream(id,&spec);
-        if (p->stream) SDL_ResumeAudioStreamDevice(p->stream);
-        else { fflush(stdout); fprintf(stderr,"Runtime: SDL audio stream failed (%s); port %d uses the timer sink\n",SDL_GetError(),id); }
-    }
-    p->stats=getenv("BB_AUDIO_STATS")!=NULL;
-    const char *dump=getenv("BB_AUDIO_DUMP");
-    if (dump) {
-        char path[4096];
-        snprintf(path,sizeof(path),"%s.port%d.%dch.%s",dump,id,p->channels,p->is_float ? "f32" : "s16");
-        p->dump=fopen(path,"wb");
-    }
-    ++ports_opened;
-    pthread_mutex_unlock(&table_lock);
-    printf("Runtime: audio port %d opened (type %d, %d ch, %s, %u frames%s)\n",id,type,p->channels,p->is_float ? "float" : "s16",length,
-           p->out_channels==2 && p->channels==8 ? ", folded to stereo" : p->out_channels==6 && p->channels==8 ? ", folded to 5.1" : "");
-    return (type<<16) | id | 0x20000000;
-}
-static ABI int32_t audio_close(int32_t handle) {
-    pthread_mutex_lock(&table_lock);
-    int32_t error=0;
-    Port *p=port_of(handle,&error);
-    if (p) {
-        pthread_mutex_lock(&p->lock);
-        if (p->stream) SDL_DestroyAudioStream(p->stream);
-        if (p->dump) fclose(p->dump);
-        p->dump=NULL;
-        p->stream=NULL; p->used=0;
-        pthread_mutex_unlock(&p->lock);
-    }
-    pthread_mutex_unlock(&table_lock);
-    return p ? 0 : error;
-}
-/* bbport: the game's sound while the shader preparation page shows (BB_PREP_AUDIO): 'a' audible (default: the page
- * keeps to half the threads, or the music stuttered); experiments: 'm' mute (it plays on silently and is heard from
- * where it got to), 'p' pause (the output call waits until the page closes; U3 then asserted in DestroyMutex,
- * 0x80020010: a lock still held by the waiting sound thread). vk_pipeline_serialization.cpp reads the same switch for
- * the thread count. */
-static char prep_audio_mode(void) {
-    static char mode;
-    if (!mode) { const char *e=getenv("BB_PREP_AUDIO"); mode=e && (e[0]=='m' || e[0]=='p') ? e[0] : 'a'; }
-    return mode;
-}
-/* `pace`: wait for this port's next period. sceAudioOutOutputs waits once for all its ports. */
-static int32_t output_port(int32_t handle, const void *data, int pace) {
-    int32_t error=0;
-    if (prep_audio_mode()=='p') {
-        while (bbgpu_preparation_screen()) SDL_Delay(10);
-    }
-    runtime_freeze_point();
-    pthread_mutex_lock(&table_lock);
-    Port *p=port_of(handle,&error);
-    pthread_mutex_unlock(&table_lock);
-    if (!p) return error;
-    pthread_mutex_lock(&p->lock);
-    size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
-    uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
-    if (data) {
-        /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
-        unsigned char converted[2048*8*4];
-        static const int remap[8]={0,1,2,3,6,7,4,5};
-        /* No SDL stream (timer sink, BB_AUDIO=none) and no dump: nothing takes the samples. */
-        const int wanted=p->stream || p->dump;
-        if (wanted) for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
-            int target=p->channels==8 && !p->std_layout ? remap[c] : c;
-            size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
-            float gain=(float)p->volume[c]/VOLUME_0DB;
-            if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); v*=gain; memcpy(converted+to*4,&v,4); }
-            else { int16_t v; memcpy(&v,(const char *)data+from*2,2); v=(int16_t)((float)v*gain); memcpy(converted+to*2,&v,2); }
-        }
-        if (p->dump) fwrite(converted,1,bytes,p->dump);
-        /* Fewer speakers than the game's 7.1 mix: stereo gets FL/FR at full level and centre and
-           surrounds at -3 dB (LFE dropped); 5.1 keeps FL FR FC LFE and adds the back pair to the
-           sides at -3 dB. */
-        const unsigned char *queue_data=converted;
-        size_t queue_bytes=bytes;
-        unsigned char folded[2048*6*4];
-        if (p->stream && p->channels==8 && p->out_channels>0 && p->out_channels<8) {
-            const int n=p->out_channels;
-            for (size_t f=0;f<(size_t)p->frames;++f) {
-                float s[8], o[6];
-                for (int c=0;c<8;++c) {
-                    if (p->is_float) memcpy(&s[c],converted+(f*8+(size_t)c)*4,4);
-                    else { int16_t v; memcpy(&v,converted+(f*8+(size_t)c)*2,2); s[c]=(float)v/32768.0f; }
-                }
-                /* SDL 7.1 order: FL FR FC LFE BL BR SL SR */
-                if (n==6) { o[0]=s[0]; o[1]=s[1]; o[2]=s[2]; o[3]=s[3]; o[4]=s[6]+0.7071f*s[4]; o[5]=s[7]+0.7071f*s[5]; }
-                else { o[0]=s[0]+0.7071f*(s[2]+s[4]+s[6]); o[1]=s[1]+0.7071f*(s[2]+s[5]+s[7]); }
-                for (int c=0;c<n;++c) {
-                    float v=o[c]>1.0f ? 1.0f : o[c]<-1.0f ? -1.0f : o[c];
-                    if (p->is_float) memcpy(folded+(f*(size_t)n+(size_t)c)*4,&v,4);
-                    else { int16_t a=(int16_t)(v*32767.0f); memcpy(folded+(f*(size_t)n+(size_t)c)*2,&a,2); }
-                }
-            }
-            queue_data=folded;
-            queue_bytes=(size_t)p->frames*(size_t)n*(size_t)p->sample_bytes;
-        }
-        if (p->stats) {
-            uint64_t now=now_ns();
-            if (!p->stat_start_ns) { p->stat_start_ns=now; p->stat_min_queued=1<<30; }
-            else if (now-p->stat_last_ns>p->stat_max_gap_ns) p->stat_max_gap_ns=now-p->stat_last_ns;
-            p->stat_last_ns=now; ++p->stat_buffers;
-            if (p->stream) {
-                int queued=SDL_GetAudioStreamQueued(p->stream);
-                if (queued<p->stat_min_queued) p->stat_min_queued=queued;
-                if (queued==0) ++p->stat_starved;
-            }
-            if (now-p->stat_start_ns>=5000000000u) {
-                printf("Audio stats port %d: %u buffers/5s (expected %u), max gap %.2f ms, min queued %d bytes, starved %u\n",
-                       (int)(p-ports),p->stat_buffers,(unsigned)(5u*48000u/(unsigned)p->frames),p->stat_max_gap_ns/1e6,
-                       p->stat_min_queued,p->stat_starved);
-                p->stat_start_ns=now; p->stat_max_gap_ns=0; p->stat_starved=0; p->stat_buffers=0; p->stat_min_queued=1<<30;
-            }
-        }
-        if (pace) {
-            uint64_t now=now_ns();
-            if (!p->next_deadline_ns || now>p->next_deadline_ns+8*period) p->next_deadline_ns=now; /* start or stall: restart cadence */
-            else sleep_until(p->next_deadline_ns);
-            p->next_deadline_ns+=period;
-        }
-        if (p->stream) {
-            /* The device drains the queue in quanta (21 ms on PipeWire), so the level
-               is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
-            int qb=(int)queue_bytes, low=2*qb, queued=SDL_GetAudioStreamQueued(p->stream);
-            static const unsigned char silence[2048*8*4];
-            if (queued<qb) {
-                SDL_PutAudioStreamData(p->stream,silence,low-queued<qb ? low-queued : qb);
-                queued=low;
-            }
-            if (!p->window_count || queued<p->window_min) p->window_min=queued;
-            if (++p->window_count==32) {
-                p->adjust_ns=p->window_min>low+2*qb ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
-                p->window_count=0;
-            }
-            p->next_deadline_ns+=(uint64_t)p->adjust_ns;
-            /* BB_PREP_AUDIO=mute: silent while the preparation page shows; the game's output goes on at its pace,
-             * only its samples are replaced. */
-            const int silent=prep_audio_mode()=='m' && bbgpu_preparation_screen() && qb<=(int)sizeof(silence);
-            SDL_PutAudioStreamData(p->stream,silent ? (const void *)silence : queue_data,qb);
-        }
-        ++buffers_out;
-    }
-    p->last_output_us=now_ns()/1000;
-    pthread_mutex_unlock(&p->lock);
-    return data ? (int32_t)samples : 0;
-}
-static ABI int32_t audio_output(int32_t handle, const void *data) { return output_port(handle,data,1); }
-typedef struct { int32_t handle; const void *data; } OutputParam;
-static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
-    if (!params) return ERR_INVALID_POINTER;
-    if (!count || count>PORTS) return ERR_PORT_FULL;
-    int32_t result=0;
-    /* One period per call for all ports (FMOD feeds main and BGM together): pacing every
-       port would halve the rate and starve both. */
-    for (uint32_t i=0;i<count;++i) { int32_t r=output_port(params[i].handle,params[i].data,i==0); if (r<0) return r; result=r; }
-    return result;
-}
-static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *volume) {
-    int32_t error=0;
-    pthread_mutex_lock(&table_lock);
-    Port *p=port_of(handle,&error);
-    pthread_mutex_unlock(&table_lock);
-    if (!p) return error;
-    if (!volume) return ERR_INVALID_POINTER;
-    pthread_mutex_lock(&p->lock);
-    for (int c=0;c<8;++c) if (flags & (1<<c)) {
-        if (volume[c]<0 || volume[c]>VOLUME_0DB) { pthread_mutex_unlock(&p->lock); return ERR_INVALID_VOLUME; }
-        p->volume[c]=volume[c];
-    }
-    pthread_mutex_unlock(&p->lock);
     return 0;
-}
-static ABI int32_t audio_state(int32_t handle, PortState *state) {
-    int32_t error=0;
-    pthread_mutex_lock(&table_lock);
-    Port *p=port_of(handle,&error);
-    pthread_mutex_unlock(&table_lock);
-    if (!p) return error;
-    if (!state) return ERR_INVALID_POINTER;
-    memset(state,0,sizeof(*state));
-    switch (p->type) {
-    case 2: case 3: state->output=0x40; state->channel=1; break;          /* headphone */
-    case 4: state->output=0x04; state->channel=1; state->volume=127; break; /* pad speaker */
-    /* The speaker layout of the output: the game picks its mix (stereo, 5.1, 7.1) from this. */
-    default: state->output=0x01; state->channel=(uint8_t)(p->channels>2 ? speaker_count() : p->channels); break;
-    }
-    return 0;
-}
-static ABI int32_t audio_last_time(int32_t handle, uint64_t *time) {
-    int32_t error=0;
-    pthread_mutex_lock(&table_lock);
-    Port *p=port_of(handle,&error);
-    pthread_mutex_unlock(&table_lock);
-    if (!p) return error;
-    if (!time) return ERR_INVALID_POINTER;
-    *time=p->last_output_us; return 0;
 }
 
-static const RuntimeExport exports[]={
-    {"sceAudioOutInit",audio_init}, {"sceAudioOutOpen",audio_open}, {"sceAudioOutClose",audio_close},
-    {"sceAudioOutOutput",audio_output}, {"sceAudioOutOutputs",audio_outputs},
-    {"sceAudioOutSetVolume",audio_volume}, {"sceAudioOutGetPortState",audio_state},
-    {"sceAudioOutGetLastOutputTime",audio_last_time},
+static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_t frames,
+                              uint32_t rate, uint32_t param) {
+    (void)user;
+    (void)index;
+    if (!frames || frames > AUDIO_BLOCK || (frames & 0xff)) return ERR_INVALID_SIZE;
+    if (rate != AUDIO_RATE) return ERR_INVALID_FREQ;
+    uint32_t format = param & 0xff;
+    if (format > 7) return ERR_INVALID_FORMAT;
+    int first, last;
+    if (!port_range(type, &first, &last)) return ERR_INVALID_TYPE;
+    static const int channels[] = {1, 2, 8, 1, 2, 8, 8, 8};
+
+    pthread_mutex_lock(&table_lock);
+    if (!initialized) {
+        pthread_mutex_unlock(&table_lock);
+        return ERR_NOT_INIT;
+    }
+    int id = first;
+    while (id <= last && ports[id].handle) ++id;
+    if (id > last) {
+        pthread_mutex_unlock(&table_lock);
+        return ERR_PORT_FULL;
+    }
+    audio_backend_lock();
+    bool opened = audio_voice_open(&mixer, (unsigned)id, frames);
+    audio_backend_unlock();
+    if (!opened) {
+        pthread_mutex_unlock(&table_lock);
+        return ERR_OUT_OF_MEMORY;
+    }
+    Port *port = &ports[id];
+    unsigned gen = port->generation;
+    /* Preserve the initial handles and port type bits. Reopening changes the generation. */
+    int32_t handle = (int32_t)(0x20000000u | ((uint32_t)type << 16) | (unsigned)id |
+                              ((gen & 0xff) << 8) | ((gen & 0x3f00) << 15));
+    *port = (Port){ .handle = handle, .type = type, .pad_level = VOLUME_0DB,
+                    .generation = gen, .frames = frames, .min_depth = UINT32_MAX,
+                    .input = { .channels = channels[format], .floating = format >= 3 && format != 6,
+                               .standard_order = format >= 6 } };
+    for (int c = 0; c < AUDIO_CHANNELS; ++c) port->input.volume[c] = VOLUME_0DB;
+    const char *dump = getenv("BB_AUDIO_DUMP");
+    if (dump && *dump) {
+        char path[4096];
+        snprintf(path, sizeof(path), "%s.port%d.%dch.%s", dump, id, port->input.channels,
+                 port->input.floating ? "f32" : "s16");
+        port->dump = fopen(path, "wb");
+    }
+    bool floating = port->input.floating;
+    atomic_fetch_add_explicit(&ports_opened, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&table_lock);
+    printf("Runtime: audio port %d opened (type %d, %d ch, %s, %u frames)\n",
+           id, type, channels[format], floating ? "float" : "S16", frames);
+    return handle;
+}
+
+static ABI int32_t audio_close(int32_t handle) {
+    int32_t error = 0;
+    pthread_mutex_lock(&table_lock);
+    Port *port = find_port(handle, &error);
+    if (port) {
+        audio_backend_lock();
+        audio_voice_close(&mixer, (unsigned)(port - ports));
+        audio_backend_unlock();
+        if (port->dump) fclose(port->dump);
+        port->dump = NULL;
+        port->handle = 0;
+        ++port->generation;
+    }
+    pthread_mutex_unlock(&table_lock);
+    return error;
+}
+
+static void dump_pcm(FILE *file, unsigned frames, const AudioInput *input, const void *data) {
+    /* This opt-in diagnostic runs only on the producer. Keep the original dump layout. */
+    float samples[64 * AUDIO_CHANNELS];
+    int16_t integer[64 * AUDIO_CHANNELS];
+    unsigned channels = (unsigned)input->channels;
+    for (unsigned base = 0; base < frames; base += 64) {
+        unsigned count = frames - base < 64 ? frames - base : 64;
+        for (unsigned f = 0; f < count; ++f)
+            audio_pcm_frame(samples + f * channels, input, data, base + f);
+        if (input->floating) {
+            fwrite(samples, sizeof(*samples), count * channels, file);
+        } else {
+            for (unsigned i = 0; i < count * channels; ++i) integer[i] = (int16_t)(samples[i] * 32768.0f);
+            fwrite(integer, sizeof(*integer), count * channels, file);
+        }
+    }
+}
+
+static void correct_clock(Port *port, unsigned index, uint64_t period) {
+    if (!audio_backend_active()) {
+        port->adjustment_ns = 0;
+        port->window_count = 0;
+        port->min_depth = UINT32_MAX;
+        return;
+    }
+    AudioVoice *voice = &mixer.voices[index];
+    unsigned depth = audio_voice_queued(voice);
+    if (depth < port->min_depth) port->min_depth = depth;
+    if (++port->window_count < 32) return;
+    unsigned target = audio_voice_target(&mixer, voice);
+    /* Minimum depth is sampled after submission, so account for the block we just wrote.
+     * Slow drift correction is not a catch-up burst after game stalls. */
+    if (port->min_depth > target + port->frames) port->adjustment_ns = (int64_t)(period / 128);
+    else if (port->min_depth + port->frames < target) port->adjustment_ns = -(int64_t)(period / 128);
+    else port->adjustment_ns = 0;
+    port->min_depth = UINT32_MAX;
+    port->window_count = 0;
+}
+
+static int32_t submit(const OutputParam *params, uint32_t count) {
+    OutputParam batch[AUDIO_PORTS];
+    memcpy(batch, params, count * sizeof(*batch));
+    runtime_freeze_point();
+    pthread_mutex_lock(&table_lock);
+    Port *selected[AUDIO_PORTS];
+    int32_t result = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        selected[i] = find_port(batch[i].handle, &result);
+        if (!selected[i]) {
+            pthread_mutex_unlock(&table_lock);
+            return result;
+        }
+    }
+    Port *clock_port = NULL;
+    uint64_t deadline = monotonic_ns();
+    for (uint32_t i = 0; i < count; ++i) {
+        Port *port = selected[i];
+        const void *data = batch[i].data;
+        result = 0;
+        if (!data) continue;
+        unsigned index = (unsigned)(port - ports);
+        AudioInput input = port->input;
+        if (port->type == 4) {
+            for (int c = 0; c < input.channels; ++c)
+                input.volume[c] = (int32_t)((int64_t)input.volume[c] * port->pad_level / VOLUME_0DB);
+        }
+        if (audio_backend_active()) audio_voice_submit(&mixer, index, &input, data);
+        if (port->dump) dump_pcm(port->dump, port->frames, &input, data);
+        atomic_fetch_add_explicit(&buffers_out, 1, memory_order_relaxed);
+        result = (int32_t)port->frames * input.channels;
+        if (!clock_port) {
+            const uint64_t period = port->frames * UINT64_C(1000000000) / AUDIO_RATE;
+            correct_clock(port, index, period);
+            uint64_t now = monotonic_ns();
+            deadline = port->next_deadline_ns;
+            if (deadline && now > deadline + period / 2) {
+                atomic_fetch_add_explicit(&mixer.late, 1, memory_order_relaxed);
+                deadline = now;
+            }
+            if (!deadline) deadline = now;
+            port->next_deadline_ns = deadline + (uint64_t)((int64_t)period + port->adjustment_ns);
+            clock_port = port;
+        }
+    }
+    pthread_mutex_unlock(&table_lock);
+    sleep_until(deadline);
+    uint64_t now = monotonic_ns() / 1000;
+    pthread_mutex_lock(&table_lock);
+    for (uint32_t i = 0; i < count; ++i) {
+        Port *port = selected[i];
+        if (port->handle == batch[i].handle && port->last_output_us < now) port->last_output_us = now;
+    }
+    pthread_mutex_unlock(&table_lock);
+    return result;
+}
+
+static ABI int32_t audio_output(int32_t handle, const void *data) {
+    const OutputParam param = {handle, data};
+    return submit(&param, 1);
+}
+
+static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
+    if (!params) return ERR_INVALID_POINTER;
+    if (!count || count > AUDIO_PORTS) return ERR_PORT_FULL;
+    return submit(params, count);
+}
+
+static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *volume) {
+    if (!volume) return ERR_INVALID_POINTER;
+    int32_t error = 0;
+    pthread_mutex_lock(&table_lock);
+    Port *port = find_port(handle, &error);
+    if (port) {
+        for (int c = 0; c < AUDIO_CHANNELS; ++c)
+            if ((flags & (1 << c)) && (volume[c] < 0 || volume[c] > VOLUME_0DB)) error = ERR_INVALID_VOLUME;
+        if (!error)
+            for (int c = 0; c < AUDIO_CHANNELS; ++c)
+                if (flags & (1 << c)) port->input.volume[c] = volume[c];
+    }
+    pthread_mutex_unlock(&table_lock);
+    return error;
+}
+
+static ABI int32_t audio_pad_level(int32_t handle, int32_t level) {
+    int32_t error = 0;
+    pthread_mutex_lock(&table_lock);
+    Port *port = find_port(handle, &error);
+    if (port) {
+        if (port->type != 4) error = ERR_INVALID_TYPE;
+        else if (level < 0 || level > VOLUME_0DB) error = ERR_INVALID_MIXLEVEL;
+        else port->pad_level = level;
+    }
+    pthread_mutex_unlock(&table_lock);
+    return error;
+}
+
+static ABI int32_t audio_state(int32_t handle, PortState *state) {
+    if (!state) return ERR_INVALID_POINTER;
+    int32_t error = 0;
+    pthread_mutex_lock(&table_lock);
+    Port *port = find_port(handle, &error);
+    if (port) {
+        memset(state, 0, sizeof(*state));
+        if (port->type == 2 || port->type == 3) {
+            state->output = 0x40;
+            state->channel = 1;
+        } else if (port->type == 4) {
+            state->output = 0x04;
+            state->channel = 1;
+            state->volume = 127;
+        } else {
+            state->output = 1;
+            state->channel = (uint8_t)(port->input.channels > 2 ? mixer.channels : port->input.channels);
+        }
+    }
+    pthread_mutex_unlock(&table_lock);
+    return error;
+}
+
+static ABI int32_t audio_last_time(int32_t handle, uint64_t *time) {
+    if (!time) return ERR_INVALID_POINTER;
+    int32_t error = 0;
+    pthread_mutex_lock(&table_lock);
+    Port *port = find_port(handle, &error);
+    if (port) *time = port->last_output_us;
+    pthread_mutex_unlock(&table_lock);
+    return error;
+}
+
+static const RuntimeExport exports[] = {
+    {"sceAudioOutInit", audio_init}, {"sceAudioOutOpen", audio_open}, {"sceAudioOutClose", audio_close},
+    {"sceAudioOutOutput", audio_output}, {"sceAudioOutOutputs", audio_outputs},
+    {"sceAudioOutSetVolume", audio_volume}, {"sceAudioOutGetPortState", audio_state},
+    {"sceAudioOutGetLastOutputTime", audio_last_time}, {"sceAudioOutSetMixLevelPadSpk", audio_pad_level},
 };
-uintptr_t runtime_audio_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
-void runtime_audio_report(void) { printf("Runtime: audio ports opened=%zu, buffers output=%zu\n",ports_opened,buffers_out); }
+
+uintptr_t runtime_audio_resolve(const char *name) { return RUNTIME_LOOKUP(exports, name); }
+
+void runtime_audio_report(void) {
+    printf("Runtime: audio ports opened=%zu, buffers output=%zu\n",
+           atomic_load(&ports_opened), atomic_load(&buffers_out));
+}
