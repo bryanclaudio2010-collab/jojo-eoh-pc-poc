@@ -20,13 +20,16 @@ typedef void (ABI *GuestCallback)(void);
 void runtime_start(uint64_t capabilities);
 /* The game profile: which game's own patches apply (guest code hooks and byte patches found by fixed offsets or byte
  * patterns, GPU-side fixes keyed to that game, its save and menu tools). Set once from param.sfo's TITLE_ID before
- * anything is patched; BB_GAME_PROFILE=generic|uncharted overrides it. Unknown title ids get the generic profile:
+ * anything is patched; BB_GAME_PROFILE=generic|uncharted|eoh overrides it. Unknown title ids get the generic profile:
  * nothing game-specific patches guest memory. */
-enum { RUNTIME_GAME_GENERIC=0, RUNTIME_GAME_UNCHARTED=1 };
+enum { RUNTIME_GAME_GENERIC=0, RUNTIME_GAME_UNCHARTED=1, RUNTIME_GAME_EOH=2 };
 void runtime_game_profile_configure(const char *title_id);
 int runtime_game_profile(void);
 const char *runtime_game_profile_name(void);
 int runtime_game_uncharted(void);
+int runtime_game_eoh(void);
+/* Native EoH timing patches for the EU 1.00 CUSA04909 image (BB_JOJO_NATIVE60=1). */
+void runtime_jojo60_install(unsigned char *guest_image,size_t guest_size);
 uintptr_t runtime_resolve(const char *name, int is_data);
 void runtime_report(void);
 void runtime_finalize(void *dso);
@@ -219,6 +222,10 @@ float *runtime_callback_xmm(const uint64_t *regs, int x);
 double runtime_wait_begin(void);
 /* JoJo EoH frame pacing (BB_JOJO_FRAME_LOG, BB_JOJO_VSYNC_INTERVAL): sees each sceKernelWaitEventFlag's caller. */
 void runtime_framerate_flag_wait(const void *ret);
+/* Gate title/menu/cutscene input to the same 30 Hz ticks used by their half-rate game tasks. */
+void runtime_pad_set_frame_gate(volatile unsigned char *mode, volatile unsigned char *menu_mode,
+                                volatile const unsigned char *parity, volatile const int *battle,
+                                const volatile unsigned char *fast_menus, volatile unsigned char *fast_now);
 void runtime_wait_end(const char *what, double start);
 /* Shader preparation page (on by default; BB_PREP_FREEZE=0: off, the game runs behind the page): while it shows, the game's threads stop at their next wait,
  * lock, yield or sound output (runtime_freeze_point; cooperative: never inside a host lock) and all go on together

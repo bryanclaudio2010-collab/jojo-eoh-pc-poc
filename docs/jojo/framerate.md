@@ -14,7 +14,7 @@ It is not the flip rate and not the flip mode:
 
 ## Fixed or variable timestep: fixed (game time = frames)
 
-- No delta time reaches the game. The frame step calls each task's virtual update (`call [rax+0x18]`, `ce4040`, `ca1940`) with no time argument.
+- No delta time reaches the task callbacks. The frame system invokes the `+0x18` virtual slot in `0xca1940` and the `+0x08` slot in `0xca18b0`, without a time argument. The separate `0xce4040` helper merges scheduler task lists; it is not the game update callback.
 - The engine's frame-rate helpers derive everything from the interval, not a clock: `0xcb8660` returns 59.94/interval (fps), and `0xcb8630`/`0xcb8690` return 1e6/fps (µs per frame). Game code uses them for frame-counted timeouts: for example `0x99e06e` waits 2*fps frames, and `0x772b08`/`0x773d6c`/`0x773dde` compare a frame count against 40*fps.
 - The image has no float 1/30, 1/60, 0.0333 or 0.0167 constant at all. It has 309 references to 30.0f, so durations are counted in 30-per-second frames throughout.
 - Clocks: `clock_gettime` (11 sites), `sceKernelReadTsc` (6 sites, a CRI/sound worker at `0xd655f0` that only measures itself), `time`, gettimeofday. They feed play-time stamps (`0x9e2614`, whole seconds), the debug meter and middleware. No game-update path uses them.
@@ -49,23 +49,64 @@ One test start ended silently at 3.5 s, after 'SkinnningThread' and before the h
 
 The generic route behaves the same way: `BB_VBLANK_HZ=120` would let the vsync thread count 2 vblanks of 120 Hz, which also gives 60 fps at double speed. So a flip-rate or vblank override cannot unlock this game on its own.
 
-## Can it be fixed properly?
+## Native 60 FPS implementation
 
-- **Halve the per-frame step:** not feasible. There is no single step value. Game time is integer and float frame counts in 30-per-second units all over the code: animations, hit-stun, AI, timers, the helpers' timeouts. Only the timeouts built on `0xcb8660` would scale with the interval.
-- **Update at 30 Hz, render at 60 Hz with interpolation:** the nucc frame step runs update and draw tasks in the same lists. This would need:
-  - splitting the task lists into update and draw;
-  - running the update every other vblank;
-  - saving the previous state of every transform, bone palette, camera, particle and trail, and interpolating it on the in-between frames.
-  This is a large reverse-engineering job on a binary engine: weeks, with a high risk of artefacts such as UI, effects and hit-stop. Not recommended now.
-- **Repeat the frame:** running only the draw tasks on in-between frames gives no gain. They would show the same state.
-- **Frame generation:** a 30 fps simulation with FSR 3 or DLSS frame generation presenting 60. This already exists in the port (`frame_gen=fsr3|dlss`, `BB_FRAME_GEN`), but it has not been tested on JoJo yet. It needs good motion vectors (the port's object-motion pass) and a clean HUD split. It is the realistic way to show 60 fps at normal game speed.
+The raw interval-1 experiment established that the game can execute and submit 60 engine frames per second, but its frame-counted systems then ran too quickly. The new EU 1.00 patch keeps interval 1 and adjusts the game-side timing systems that assume 30 Hz: battle time scale, frame counters, task cadence, combat timers, hit-stop, movement and camera sequences, and selected UI/action timers. Menus and cutscene input are gated to their matching half-rate task ticks; combat input stays available every frame.
 
-## Recommendation
+The patch uses exact byte signatures for the `CUSA04909` EU 1.00 EBOOT and is refused when those signatures do not match. It does not add a general-purpose delta-time argument to the game callbacks; instead, it corrects the known frame-counted systems at their call sites. The normal EoH launch profile enables it with `BB_JOJO_NATIVE60=1`, can be forced back to 30 FPS with `BB_JOJO_NATIVE60=0`, and sets `BB_FRAME_GEN=off`.
 
-- Do not ship a 60 fps launcher option: the game logic is frame-locked and would run at double speed.
-- Keep `BB_JOJO_VSYNC_INTERVAL` as a diagnostic only (off by default; useful for a "turbo" or for checking how long the CPU and GPU take per frame).
-- For a smoother picture, try frame generation on JoJo next, with output to a 60 Hz or higher display.
+The earlier scheduler tracing remains useful for follow-up work. In paired 20-second runs (`BB_FRAME_GEN=off`), counts were:
+
+| Guest entry | Default interval 2 | Diagnostic interval 1 | Calls per engine step |
+|---|---:|---:|---:|
+| `0xca4ce0` frame-step entry | 306 | 595 | reference |
+| `0xca1940` virtual slot `+0x18` | 306 | 595 | 1 in both runs |
+| `0xca18b0` virtual slot `+0x08` | 307 | 596 | about 1 in both runs |
+| `0xca1990` task-list phase | 612 | 1,190 | 2 in both runs |
+
+The callback targets behind the virtual slots remain only partially classified, so those counts alone do not prove that every gameplay draw path shares the same task list. The native patch therefore remains version-gated and should be checked against combat timing on additional actions and stages.
+
+A render-only repeat at 60 Hz would leave game animation and simulation at 30 Hz and does not meet the native 60-update target. Frame generation is out of scope and was disabled for these runs.
 
 ## Commits
 
 - `ba191d09`: src/runtime_framerate.c (new), hooked from runtime_eventflag.c, declared in runtime.h.
+
+## Earlier raw interval test on Acer (2026-12-07)
+
+The EU 1.00 dump was tested with isolated save/cache directories and the game window forced to the secondary Acer at 1366x768. The guest's render buffer still reports 1920x1080; that is the internal output size and does not determine the desktop window size.
+
+Paired measurements on the rebuilt port, after the 10-second warm-up:
+
+| Setting | Engine updates | VideoOut vblank waits | Successful buffer submissions |
+|---|---:|---:|---:|
+| Default interval 2 | 30.00 Hz | 59.99 Hz | 30.00 Hz |
+| Diagnostic interval 1 | 59.99 Hz | 60.00 Hz | 59.995 Hz |
+
+This confirms the unlock reaches 60 engine steps and submits a new game buffer on each step. It does not establish correct game speed: the title's update calls have no delta-time parameter, and the existing logo timing comparison shows interval 1 advances frame-counted game time about twice as fast. Do not treat interval 1 as a finished 60 FPS patch.
+
+The per-flip trace records monotonic timestamps and buffer indices for every successful `sceVideoOutSubmitFlip`. The stable section alternates buffers at about 33.3 ms in default mode and 16.7 ms in interval 1. The two tests also detected `XInput Controller #1` as connected and in use. Visual inspection on the Acer reached Character Select after boot, without returning to the Iggy loading screen. The network trace saw NP availability checks and NetCtl initialization/termination, but no dialog API calls or offline dialog in these tested sessions; that observation is limited to the recorded startup/menu path.
+
+Use `tools/jojo_framerate_trace.py` to repeat the capture. It validates the EBOOT hash, selects the requested display, isolates saves and caches, records frame-rate windows, VideoOut timing, submitted flips, event flags, guest-function entries, network calls, dialogs and controller detection, then writes a JSON summary and sidecar CSV/logs. `compare` ignores the first ten seconds when calculating the median engine rate so shader/load startup does not skew the steady-state comparison. The Vulkan `BB_FRAME_TRACE` hook did not emit an armed message or trace file in these EoH runs; the HLE VideoOut flip ledger is the verified presentation measurement.
+
+Example:
+
+```powershell
+python tools\jojo_framerate_trace.py run --game C:\Games\CUSA04909 --session work\eoh-30 --interval 0
+python tools\jojo_framerate_trace.py run --game C:\Games\CUSA04909 --session work\eoh-60 --interval 1
+python tools\jojo_framerate_trace.py compare work\eoh-30 work\eoh-60
+```
+
+## Native patch live run (2026-12-07)
+
+The rebuilt `bb-probe.exe` ran the exact EU 1.00 EBOOT (`FAAD64688F5AC9DD63C998E0DB509BA8CB4E4D527FD7E389CBD3F259D4B4EAC1`) with `BB_JOJO_NATIVE60=1`, isolated save/cache folders, and `BB_FRAME_GEN=off`. The session ran to the trace collector's 300-second limit without a patch signature rejection. The window was moved from the Acer to the primary `DISPLAY1`; the captured game client filled the primary 1920x1080 display.
+
+After the first 10 seconds, 57 five-second engine-rate windows had a 60.00 FPS median and a 56.78–60.06 FPS range. Three windows fell below 59.9 FPS (59.60, 56.78, and 57.82); the other 54 were at or above 59.97. Across the recorded two-second VideoOut windows, vblank waits and successful buffer submissions were both about 60 per second. This confirms native engine updates and game-buffer submissions near 60 Hz on the primary display, with a few brief performance dips; it is not a claim of mathematically perfect 60.000 FPS.
+
+The windowed capture showed an active training battle rather than the Iggy loading screen. The HUD counter changed from 40 to 28 over 20.689 seconds. Its exact meaning was not independently instrumented, so this observation cannot by itself establish a simulation-speed error or prove wall-clock equivalence. No controlled movement/physics comparison against the 30 FPS baseline was performed in this run; the engine/FPS data establish the native 60 Hz path, while complete physical equivalence remains unproven. The detected XInput controller was connected, but no manual input sequence was recorded.
+
+Reproduce the native run on the primary display with:
+
+```powershell
+python tools\jojo_framerate_trace.py run --game C:\Games\CUSA04909 --session work\eoh-native60 --native60 --display primary --timeout 300 --render-trace-seconds 0
+```

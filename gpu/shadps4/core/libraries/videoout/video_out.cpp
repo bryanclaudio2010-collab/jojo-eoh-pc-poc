@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <mutex>
@@ -28,6 +29,70 @@ namespace Libraries::VideoOut {
 extern std::atomic<u64> flip_status_reads, vblank_status_reads;
 
 static std::unique_ptr<VideoOutDriver> driver;
+
+namespace {
+struct JojoVideoTimingTrace {
+    std::atomic<u64> vblank_waits{0};
+    std::atomic<u64> flips{0};
+    std::atomic<u64> flip_log_sequence{0};
+    std::mutex report_mutex;
+    std::chrono::steady_clock::time_point trace_start{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point report_time{trace_start};
+    u64 reported_waits{};
+    u64 reported_flips{};
+};
+
+bool JojoVideoTimingTraceOn() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_JOJO_TIMING_TRACE");
+        return value && value[0] == '1';
+    }();
+    return enabled;
+}
+
+JojoVideoTimingTrace& JojoVideoTrace() {
+    static JojoVideoTimingTrace trace;
+    return trace;
+}
+
+void JojoTraceVblankWait(s32 handle, u64 vblank_count) {
+    if (!JojoVideoTimingTraceOn()) return;
+    auto& trace = JojoVideoTrace();
+    const u64 waits = trace.vblank_waits.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto now = std::chrono::steady_clock::now();
+    std::scoped_lock lock{trace.report_mutex};
+    if (now - trace.report_time < std::chrono::seconds(2)) return;
+    const u64 flips = trace.flips.load(std::memory_order_relaxed);
+    const double window_seconds = std::chrono::duration<double>(now - trace.report_time).count();
+    const u64 wait_delta = waits - trace.reported_waits;
+    const u64 flip_delta = flips - trace.reported_flips;
+    std::printf("VideoOut timing: sceVideoOutWaitVblank calls=%llu (+%llu), "
+                "sceVideoOutSubmitFlip calls=%llu (+%llu), latest vblank=%llu, handle=%d, "
+                "window=%.3fs, wait_hz=%.2f, submit_hz=%.2f\n",
+                static_cast<unsigned long long>(waits),
+                static_cast<unsigned long long>(wait_delta),
+                static_cast<unsigned long long>(flips),
+                static_cast<unsigned long long>(flip_delta),
+                static_cast<unsigned long long>(vblank_count), handle, window_seconds,
+                window_seconds > 0.0 ? double(wait_delta) / window_seconds : 0.0,
+                window_seconds > 0.0 ? double(flip_delta) / window_seconds : 0.0);
+    std::fflush(stdout);
+    trace.reported_waits = waits;
+    trace.reported_flips = flips;
+    trace.report_time = now;
+}
+
+void JojoTraceFlipSubmitted(s32 handle, s32 buffer_index) {
+    if (!JojoVideoTimingTraceOn()) return;
+    auto& trace = JojoVideoTrace();
+    trace.flips.fetch_add(1, std::memory_order_relaxed);
+    const u64 sequence = trace.flip_log_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - trace.trace_start).count();
+    std::printf("VideoOut flip: seq=%llu at=%.6f s, handle=%d, buffer=%d\n",
+                static_cast<unsigned long long>(sequence), elapsed, handle, buffer_index);
+    std::fflush(stdout);
+}
+} // namespace
 
 void PS4_SYSV_ABI sceVideoOutSetBufferAttribute(BufferAttribute* attribute, PixelFormat pixelFormat,
                                                 u32 tilingMode, u32 aspectRatio, u32 width,
@@ -151,6 +216,10 @@ s32 PS4_SYSV_ABI sceVideoOutRegisterBuffers(s32 handle, s32 startIndex, void* co
 s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
     LOG_TRACE(Lib_VideoOut, "called");
     driver->GetPort(handle)->flip_rate = rate;
+    if (JojoVideoTimingTraceOn()) {
+        std::printf("VideoOut timing: sceVideoOutSetFlipRate(handle=%d, rate=%d) -> %d\n", handle, rate, ORBIS_OK);
+        std::fflush(stdout);
+    }
     return ORBIS_OK;
 }
 
@@ -193,6 +262,9 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode
     if (!driver->SubmitFlip(port, bufferIndex, flipArg)) {
         LOG_ERROR(Lib_VideoOut, "Flip queue is full");
         return ORBIS_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
+    }
+    if (bufferIndex != -1) {
+        JojoTraceFlipSubmitted(handle, bufferIndex);
     }
 
     return ORBIS_OK;
@@ -434,6 +506,9 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
     std::unique_lock lock{port->vo_mutex};
     const auto prev_counter = port->vblank_status.count;
     port->vblank_cv.wait(lock, [&]() { return prev_counter != port->vblank_status.count; });
+    const auto current_counter = port->vblank_status.count;
+    lock.unlock();
+    JojoTraceVblankWait(handle, current_counter);
     return ORBIS_OK;
 }
 

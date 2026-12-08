@@ -11,6 +11,7 @@ The in-game "Apply and restart" runs this script again through BB_RESTART_COMMAN
 `--after PID` waits for the previous game process to end first (its GPU device and memory).
 """
 import ctypes
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -233,6 +234,16 @@ def main():
         out = out_root / Path(exe).stem.split('-')[0]
         prepare(game, file, out)
         run_script('content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'))
+        # Eyes of Heaven's native 60 FPS patch targets the supported EU 1.00 EBOOT.
+        # Keep an explicit BB_JOJO_NATIVE60=0 override available for troubleshooting.
+        try:
+            content = json.loads((out / 'content-profile.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            content = {}
+        if content.get('title_id') == 'CUSA04909':
+            env.setdefault('BB_WINDOW_DISPLAY', 'primary')
+            env.setdefault('BB_JOJO_NATIVE60', '1')
+            env['BB_FRAME_GEN'] = 'off'
         # The game's trophy set (sce_sys/trophy/trophy00.trp: its texts in the console language, the icons) for the
         # runtime.
         trophy_dir = out / 'trophy'

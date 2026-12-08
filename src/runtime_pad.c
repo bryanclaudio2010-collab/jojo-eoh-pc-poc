@@ -1930,12 +1930,41 @@ static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     opened=0; return 0;
 }
+/* EoH at 60 Hz runs presentation every frame but gates menu/cutscene pad changes to the
+ * corresponding 30 Hz task ticks. During a battle, input remains available every frame. */
+static volatile unsigned char *gate_mode, *gate_menu, *gate_fast_now;
+static const volatile unsigned char *gate_fast, *gate_parity;
+static const volatile int *gate_battle;
+void runtime_pad_set_frame_gate(volatile unsigned char *mode,volatile unsigned char *menu_mode,
+                                volatile const unsigned char *parity,const volatile int *battle,
+                                const volatile unsigned char *fast_menus,volatile unsigned char *fast_now) {
+    gate_parity=parity; gate_battle=battle; gate_menu=menu_mode; gate_fast=fast_menus;
+    gate_fast_now=fast_now; gate_mode=mode;
+}
+static void frame_gate(PadData *data) {
+    static int last_parity=-1;
+    static uint32_t shown;
+    const int parity=*gate_parity;
+    if (parity!=last_parity) {
+        last_parity=parity;
+        *gate_mode=*gate_battle ? 2 : *gate_mode==1 ? 0 : 1;
+        const unsigned char fast=gate_fast && *gate_fast;
+        if (gate_fast_now) *gate_fast_now=fast;
+        *gate_menu=*gate_battle ? 2 : fast ? 1 : *gate_mode;
+    }
+    if (*gate_mode==0) {
+        data->buttons=shown;
+    } else {
+        shown=data->buttons;
+    }
+}
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!data) return ERR_INVALID_ARG;
     bbgpu_input_sample(); /* low latency mode: a new frame starts here and may wait (outside the lock) */
     pthread_mutex_lock(&lock);
     sample(data); ++reads;
+    if (gate_mode) frame_gate(data);
     pthread_mutex_unlock(&lock);
     /* BB_PAD_TIMING=1 (diagnosis): every read with the same clock as BB_CAMERA_LOG (steady clock = QPC). */
     static int timing=-1;

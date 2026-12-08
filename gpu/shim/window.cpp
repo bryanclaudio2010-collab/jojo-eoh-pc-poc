@@ -66,6 +66,81 @@ u32 MouseBit(u8 button) {
     }
 }
 
+// bbport: allow a game-specific launcher profile to start on the primary display or a requested
+// secondary display. When SDL exposes only a Windows display name, "acer" falls back to secondary.
+bool RequestedDisplayPosition(const char* requested, s32* width, s32* height, int* x, int* y) {
+    if (!requested || !*requested) {
+        return false;
+    }
+
+    int count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&count);
+    if (!displays || count <= 0) {
+        SDL_free(displays);
+        std::printf("Window: could not enumerate displays for BB_WINDOW_DISPLAY=%s\n", requested);
+        return false;
+    }
+
+    const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    SDL_DisplayID selected = 0;
+    bool matched_name = false;
+    const bool request_primary = !std::strcmp(requested, "primary");
+    if (request_primary) {
+        selected = primary;
+    } else if (std::strstr(requested, "acer") || std::strstr(requested, "Acer")) {
+        for (int i = 0; i < count; ++i) {
+            const char* name = SDL_GetDisplayName(displays[i]);
+            if (name && (std::strstr(name, "Acer") || std::strstr(name, "acer"))) {
+                selected = displays[i];
+                matched_name = true;
+                break;
+            }
+        }
+    }
+    if (!selected && !request_primary) {
+        for (int i = 0; i < count; ++i) {
+            if (displays[i] != primary) {
+                selected = displays[i];
+                break;
+            }
+        }
+    }
+
+    SDL_Rect bounds{};
+    const bool positioned = selected && SDL_GetDisplayBounds(selected, &bounds);
+    if (positioned) {
+        // The game profile's 1920x1080 render size can exceed the Acer's 1366x768 desktop.
+        // Keep the requested aspect ratio and fit the actual SDL window inside that display.
+        if (width && height && *width > 0 && *height > 0 && bounds.w > 0 && bounds.h > 0) {
+            const double source_aspect = double(*width) / double(*height);
+            const double display_aspect = double(bounds.w) / double(bounds.h);
+            if (std::abs(source_aspect - display_aspect) < 0.01) {
+                // The Acer is 1366x768, effectively the same 16:9 shape as the game's 1920x1080.
+                *width = bounds.w;
+                *height = bounds.h;
+            } else {
+                const double scale = std::min({1.0, double(bounds.w) / double(*width), double(bounds.h) / double(*height)});
+                if (scale < 1.0) {
+                    *width = std::max<s32>(1, static_cast<s32>(std::floor(double(*width) * scale)));
+                    *height = std::max<s32>(1, static_cast<s32>(std::floor(double(*height) * scale)));
+                }
+            }
+        }
+        const int window_width = width ? *width : 0;
+        const int window_height = height ? *height : 0;
+        *x = bounds.x + std::max(0, bounds.w - window_width) / 2;
+        *y = bounds.y + std::max(0, bounds.h - window_height) / 2;
+        const char* selection = request_primary ? "primary" : matched_name ? "named" : "secondary";
+        std::printf("Window: BB_WINDOW_DISPLAY=%s selected %s display '%s' at (%d,%d), %dx%d; window %dx%d\n",
+                    requested, selection,
+                    SDL_GetDisplayName(selected), bounds.x, bounds.y, bounds.w, bounds.h, window_width, window_height);
+    } else {
+        std::printf("Window: could not position on BB_WINDOW_DISPLAY=%s; using SDL default\n", requested);
+    }
+    SDL_free(displays);
+    return positioned;
+}
+
 #include "bbport_cursor_data.inc"
 
 // The golden arrow of the game menus, by antikmewzik (his window.cpp BuildMenuCursors / UpdateMenuCursor, branch
@@ -259,10 +334,14 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         UNREACHABLE_MSG("Failed to initialize SDL video: {}", SDL_GetError());
     }
+    int window_x = SDL_WINDOWPOS_CENTERED;
+    int window_y = SDL_WINDOWPOS_CENTERED;
+    const bool requested_display = RequestedDisplayPosition(std::getenv("BB_WINDOW_DISPLAY"), &width_, &height_,
+                                                           &window_x, &window_y);
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, window_x);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, window_y);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width_);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height_);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
@@ -273,6 +352,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     ASSERT_MSG(window, "Failed to create window: {}", SDL_GetError());
+    if (requested_display) {
+        // Some window managers ignore the initial position on fullscreen creation. Reapply it
+        // before the first present; in windowed mode this also guarantees the intended monitor.
+        SDL_SetWindowPosition(window, window_x, window_y);
+    }
     windowed_w = width_;
     windowed_h = height_;
     start_aspect = fullscreen && fullscreen[0] == '1' ? DesktopAspect(window)

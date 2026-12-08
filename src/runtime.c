@@ -59,15 +59,21 @@ void runtime_game_profile_configure(const char *title_id) {
     game_profile=RUNTIME_GAME_GENERIC;
     for (size_t i=0;title_id && i<sizeof(uncharted)/sizeof(*uncharted);++i)
         if (!strcmp(title_id,uncharted[i])) game_profile=RUNTIME_GAME_UNCHARTED;
+    if (title_id && !strcmp(title_id,"CUSA04909")) game_profile=RUNTIME_GAME_EOH;
     const char *forced=getenv("BB_GAME_PROFILE");
     if (forced && !strcmp(forced,"generic")) game_profile=RUNTIME_GAME_GENERIC;
     else if (forced && !strcmp(forced,"uncharted")) game_profile=RUNTIME_GAME_UNCHARTED;
+    else if (forced && !strcmp(forced,"eoh")) game_profile=RUNTIME_GAME_EOH;
     printf("Game profile: %s (title id %s%s)\n",runtime_game_profile_name(),title_id && *title_id ? title_id : "unknown",
            forced && *forced ? ", BB_GAME_PROFILE" : "");
 }
 int runtime_game_profile(void) { return game_profile; }
-const char *runtime_game_profile_name(void) { return game_profile==RUNTIME_GAME_UNCHARTED ? "uncharted" : "generic"; }
+const char *runtime_game_profile_name(void) {
+    return game_profile==RUNTIME_GAME_UNCHARTED ? "uncharted" :
+           game_profile==RUNTIME_GAME_EOH ? "eoh" : "generic";
+}
 int runtime_game_uncharted(void) { return game_profile==RUNTIME_GAME_UNCHARTED; }
+int runtime_game_eoh(void) { return game_profile==RUNTIME_GAME_EOH; }
 
 void runtime_start(uint64_t flags) {
     capabilities = flags;

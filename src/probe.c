@@ -855,9 +855,8 @@ static void *report_guest_hooks(void *unused) {
     }
     return NULL;
 }
-/* BB_HOOK_DUMP=<hook offset>:<bytes>:<file>: every 20 ms the memory at the hook's last rdi
- * (an object) is appended to <file> as [double time][bytes] records (finding fields that follow
- * a value, e.g. a camera angle). */
+/* BB_HOOK_DUMP=<hook offset>:<bytes>:<file>: every 50 ms, append bytes at the hook's last rdi to <file>
+ * as [double time][bytes] records. BB_HOOK_DUMP_BEFORE adjusts rdi backwards (negative values move forwards). */
 static void *dump_hook_object(void *unused) {
     (void)unused;
     const char *spec=getenv("BB_HOOK_DUMP");
@@ -870,13 +869,14 @@ static void *dump_hook_object(void *unused) {
     if (!f || !h || !bytes) { printf("BB_HOOK_DUMP: bad specification\n"); return NULL; }
     unsigned char *copy=malloc(bytes);
     const uint64_t before=getenv("BB_HOOK_DUMP_BEFORE") ? strtoull(getenv("BB_HOOK_DUMP_BEFORE"),NULL,0) : 0;
+    if (!copy) { fclose(f); printf("BB_HOOK_DUMP: cannot allocate sample buffer\n"); return NULL; }
     for (;;) {
 #ifdef _WIN32
         Sleep(50);
 #else
         usleep(50000);
 #endif
-        const uint64_t object=h->rdi ? h->rdi-before : 0;
+        uint64_t object=h->rdi ? h->rdi-before : 0;
         if (!object) continue;
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION info;
@@ -893,6 +893,91 @@ static void *dump_hook_object(void *unused) {
     }
     return NULL;
 }
+/* BB_JOJO_TASK_LIST_TRACE=<csv>: sample EoH's two frame-system task vectors from the
+ * arguments captured at 0xca18b0/0xca1940. These calls walk a vector of wrappers; each
+ * wrapper points to a dispatch object whose vtable has the +0x08 and +0x18 callbacks.
+ * Emit a snapshot only when a vector's membership/dispatch targets change. */
+typedef struct {
+    uint64_t entry, wrapper, dispatch, vtable, slot08, slot18, payload;
+} JoJoTaskTraceRow;
+static int trace_read(uint64_t address, void *destination, size_t size) {
+    if (address<0x10000 || !destination || !size || address>UINT64_MAX-size) return 0;
+#ifdef _WIN32
+    SIZE_T got=0;
+    return ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)address,destination,size,&got) && got==size;
+#else
+    struct iovec local={destination,size}, remote={(void *)(uintptr_t)address,size};
+    return process_vm_readv(getpid(),&local,1,&remote,1,0)==(ssize_t)size;
+#endif
+}
+static void *trace_jojo_task_lists(void *argument) {
+    enum { MAX_TASKS=4096 };
+    const char *path=argument;
+    FILE *f=path ? fopen(path,"w") : NULL;
+    GuestHook *root_hook=NULL;
+    for (size_t i=0;i<guest_hook_count;++i)
+        if (guest_hooks[i].offset==0xca18b0) root_hook=&guest_hooks[i];
+    JoJoTaskTraceRow *rows=calloc(MAX_TASKS,sizeof(*rows));
+    if (!f || !root_hook || !rows) {
+        printf("JoJo task list trace: could not open output or find 0xca18b0 hook\n");
+        if (f) fclose(f);
+        free(rows);
+        return NULL;
+    }
+    fprintf(f,"record,time_s,root,active_index,buffer,count,entry,wrapper,dispatch,vtable,slot08,slot18,payload\n");
+    uint64_t previous_hash[2]={0,0};
+    int have_previous[2]={0,0};
+    for (;;) {
+#ifdef _WIN32
+        Sleep(250);
+#else
+        usleep(250000);
+#endif
+        const uint64_t root=__atomic_load_n(&root_hook->rdi,__ATOMIC_RELAXED);
+        uint32_t active=2;
+        if (!root || !trace_read(root+0x58,&active,sizeof(active)) || active>1) continue;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC,&now);
+        const double seconds=(double)now.tv_sec+now.tv_nsec*1e-9;
+        for (uint32_t buffer=0;buffer<2;++buffer) {
+            const uint64_t descriptor=root+0x10+(uint64_t)buffer*0x20;
+            uint64_t begin=0,end=0;
+            if (!trace_read(descriptor,&begin,8) || !trace_read(descriptor+8,&end,8) || end<begin ||
+                (end-begin)%8 || (end-begin)/8>MAX_TASKS) continue;
+            const size_t count=(size_t)((end-begin)/8);
+            uint64_t hash=1469598103934665603ull;
+            const uint64_t seed[]={root,buffer,count};
+            for (size_t k=0;k<sizeof(seed)/sizeof(seed[0]);++k) { hash^=seed[k]; hash*=1099511628211ull; }
+            int valid=1;
+            for (size_t k=0;k<count;++k) {
+                JoJoTaskTraceRow *row=&rows[k];
+                row->entry=begin+k*8;
+                if (!trace_read(row->entry,&row->wrapper,8) || row->wrapper<0x10000 ||
+                    !trace_read(row->wrapper,&row->dispatch,8) || row->dispatch<0x10000 ||
+                    !trace_read(row->dispatch,&row->vtable,8) || row->vtable<0x10000 ||
+                    !trace_read(row->vtable+8,&row->slot08,8) ||
+                    !trace_read(row->vtable+0x18,&row->slot18,8) ||
+                    !trace_read(row->wrapper+0x10,&row->payload,8)) { valid=0; break; }
+                const uint64_t fields[]={row->entry,row->wrapper,row->dispatch,row->vtable,
+                                        row->slot08,row->slot18,row->payload};
+                for (size_t j=0;j<sizeof(fields)/sizeof(fields[0]);++j) { hash^=fields[j]; hash*=1099511628211ull; }
+            }
+            if (!valid) continue;
+            if (have_previous[buffer] && previous_hash[buffer]==hash) continue;
+            previous_hash[buffer]=hash;
+            have_previous[buffer]=1;
+            fprintf(f,"list,%.6f,%#" PRIx64 ",%u,%u,%zu,,,,,,,\n",seconds,root,active,buffer,count);
+            for (size_t k=0;k<count;++k) {
+                const JoJoTaskTraceRow *row=&rows[k];
+                fprintf(f,"task,%.6f,%#" PRIx64 ",%u,%u,%zu,%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 "\n",
+                        seconds,root,active,buffer,count,row->entry,row->wrapper,row->dispatch,row->vtable,
+                        row->slot08,row->slot18,row->payload);
+            }
+            fflush(f);
+        }
+    }
+    return NULL;
+}
 /* Bytes of whole instructions (>= 5) a frame-pointer prologue at `f` can move, 0 if unknown. */
 static size_t prologue_bytes(const unsigned char *f) {
     if (memcmp(f,"\x55\x48\x89\xe5",4)) return 0;
@@ -905,7 +990,21 @@ static size_t prologue_bytes(const unsigned char *f) {
 static void install_guest_hooks(Segment *segments, uint64_t ns) {
     const char *spec=getenv("BB_GUEST_HOOKS");
     if (!spec || !*spec) return;
-    enum { MAX_HOOKS=16384, THUNK=80 };
+    const char *task_trace=getenv("BB_JOJO_TASK_LIST_TRACE");
+    const unsigned char task08_signature[]={0x55,0x48,0x89,0xe5,0x41,0x57};
+    const unsigned char task18_signature[]={0x55,0x48,0x89,0xe5,0x41,0x56};
+    const int task_trace_supported=task_trace && *task_trace &&
+        mapped(segments,ns,0xca18b0,sizeof(task08_signature)) &&
+        mapped(segments,ns,0xca1940,sizeof(task18_signature)) &&
+        !memcmp(image+0xca18b0,task08_signature,sizeof(task08_signature)) &&
+        !memcmp(image+0xca1940,task18_signature,sizeof(task18_signature));
+    if (task_trace && *task_trace && !task_trace_supported)
+        printf("JoJo task list trace: frame-system callback signatures do not match; trace disabled\n");
+    /* The diagnostic hook ranges used by title-specific traces need at most a
+     * few hundred entries. Keep the reservation small: 16k thunks (1.25 MiB)
+     * can fail to fit near the mapped guest image on Windows before the GPU
+     * starts, even when only a few dozen functions are requested. */
+    enum { MAX_HOOKS=4096, THUNK=80 };
     guest_hooks=calloc(MAX_HOOKS,sizeof(*guest_hooks));
     uint64_t end_of_image=0;
     for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>end_of_image) end_of_image=segments[s].address+segments[s].size;
@@ -963,6 +1062,10 @@ static void install_guest_hooks(Segment *segments, uint64_t ns) {
     pthread_t thread;
     pthread_create(&thread,NULL,report_guest_hooks,NULL);
     if (getenv("BB_HOOK_DUMP")) pthread_create(&thread,NULL,dump_hook_object,NULL);
+    if (task_trace_supported) {
+        pthread_create(&thread,NULL,trace_jojo_task_lists,(void *)task_trace);
+        printf("JoJo task list trace: sampling task vectors at 0xca18b0/0xca1940\n");
+    }
 }
 /* Game callbacks (runtime_guest_callbacks: mouse camera): a guest function whose code matches
  * the expected bytes calls a host function first, with rdi, rsi, the image base and r14 (Microsoft
@@ -2799,6 +2902,7 @@ int main(int argc, char **argv) {
             if (result) fail("module initializer failed");
         }
     }
+    if (runtime_game_eoh()) runtime_jojo60_install(image,size);
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
 #ifdef _WIN32

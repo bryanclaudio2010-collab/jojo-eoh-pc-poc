@@ -1,6 +1,6 @@
 // bbport diagnosis: BB_FRAME_TRACE=<seconds>: after that many seconds of play, records a
 // timestamped event per guest GPU wait, command processor submission and drain, draw recording
-// packet and Vulkan recording chunk for 30 guest flips, then writes them to BB_FRAME_TRACE_FILE
+// packet and Vulkan recording chunk for BB_FRAME_TRACE_FLIPS guest flips (30 by default), then writes them to BB_FRAME_TRACE_FILE
 // (default frame_trace.csv): microseconds since the first event, event, thread, argument.
 #pragma once
 
@@ -52,6 +52,18 @@ inline std::uint32_t ThreadIndex() {
     return index;
 }
 
+inline int TraceFlipLimit() {
+    static const int limit = [] {
+        const char* env = std::getenv("BB_FRAME_TRACE_FLIPS");
+        if (!env || !env[0]) {
+            return 30;
+        }
+        const int requested = std::atoi(env);
+        return requested > 0 ? (requested > 120 ? 120 : requested) : 30;
+    }();
+    return limit;
+}
+
 inline void Record(std::uint32_t code, std::uint64_t arg = 0) {
     if (g_state.load(std::memory_order_relaxed) != 1) {
         return;
@@ -66,7 +78,14 @@ inline void Record(std::uint32_t code, std::uint64_t arg = 0) {
 inline void OnFlip() {
     static const double start_seconds = [] {
         const char* env = std::getenv("BB_FRAME_TRACE");
-        return env ? std::atof(env) : -1.0;
+        const double delay = env ? std::atof(env) : -1.0;
+        if (delay >= 0.0) {
+            const char* output = std::getenv("BB_FRAME_TRACE_FILE");
+            std::printf("Frame trace: armed after %.2f s, %d guest flips, output=%s\n", delay,
+                        TraceFlipLimit(), output && output[0] ? output : "frame_trace.csv");
+            std::fflush(stdout);
+        }
+        return delay;
     }();
     if (start_seconds < 0) {
         return;
@@ -92,7 +111,7 @@ inline void OnFlip() {
         return;
     }
     Record(Flip, ++flips);
-    if (flips < 30) {
+    if (flips < TraceFlipLimit()) {
         return;
     }
     g_state.store(2, std::memory_order_release);
