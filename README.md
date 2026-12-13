@@ -95,6 +95,8 @@ Notes on this game, in [docs/jojo/](docs/jojo/):
 [crash.md](docs/jojo/crash.md), [strip_inventory.md](docs/jojo/strip_inventory.md) (what of the Uncharted port is
 kept, gated or removed). The other files in `docs/` are technical notes inherited from the base port.
 
+See the AudioOut, AJM, Windows output and test notes in [Audio runtime](docs/jojo/audio-runtime.md).
+
 Next steps:
 
 1. Find the silent crash at fight start (local crash dumps, the ideas in docs/jojo/crash.md).

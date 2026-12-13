@@ -1,7 +1,7 @@
 /* libSceAjm: audio decoder batches. Batches use the SDK chunk format (the
- * builder functions are imports, but games may also build chunks inline), and
- * run synchronously at submission: decoding a batch takes well under a
- * millisecond, so waiting always finds it complete. ATRAC9 is decoded by
+ * builder functions are imports, but games may also build chunks inline).
+ * Each context queues jobs in submission order and decodes on its own worker.
+ * ATRAC9 is decoded by
  * LibAtrac9 (MIT, third_party/LibAtrac9), MP3 by FFmpeg's decoder (U3's London streets
  * create an MP3 instance). AAC instances stop explicitly. */
 #define _GNU_SOURCE
@@ -9,7 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <libavcodec/avcodec.h>
 #include "third_party/LibAtrac9/C/src/libatrac9.h"
 
@@ -17,11 +20,15 @@
 #define ERR_INVALID_INSTANCE ((int32_t)0x80930003)
 #define ERR_INVALID_BATCH ((int32_t)0x80930004)
 #define ERR_INVALID_PARAMETER ((int32_t)0x80930005)
+#define ERR_OUT_OF_MEMORY ((int32_t)0x80930006)
 #define ERR_OUT_OF_RESOURCES ((int32_t)0x80930007)
 #define ERR_ALREADY_REGISTERED ((int32_t)0x80930009)
 #define ERR_NOT_REGISTERED ((int32_t)0x8093000A)
 #define ERR_WRONG_REVISION ((int32_t)0x8093000B)
+#define ERR_BUSY ((int32_t)0x8093000D)
+#define ERR_IN_PROGRESS ((int32_t)0x8093000F)
 #define ERR_MALFORMED_BATCH ((int32_t)0x80930011)
+#define ERR_BUFFER_TOO_BIG ((int32_t)0x80930015)
 #define ERR_CANCELLED ((int32_t)0x80930017)
 #define RESULT_NOT_INITIALIZED 0x1
 #define RESULT_INVALID_PARAMETER 0x4
@@ -33,6 +40,8 @@
 #define MAX_INSTANCES 0x3fff
 #define MAX_CONTEXTS 8
 #define MAX_BATCHES 256
+#define MAX_BATCH_BYTES (4u * 1024 * 1024)
+#define INLINE_BATCH_BYTES 1024
 enum { IDENT_JOB=0, IDENT_INPUT_RUN=1, IDENT_INPUT_CONTROL=2, IDENT_CONTROL_FLAGS=3, IDENT_RUN_FLAGS=4,
        IDENT_RETURN_ADDRESS=6, IDENT_INLINE=7, IDENT_OUTPUT_RUN=17, IDENT_OUTPUT_CONTROL=18 };
 enum { FORMAT_S16=0, FORMAT_S32=1, FORMAT_FLOAT=2 };
@@ -73,24 +82,50 @@ typedef struct {
     AVFrame *mp3_frame;
     uint32_t mp3_header, mp3_channels, mp3_rate, mp3_bitrate, mp3_frame_samples;
 } Instance;
-typedef struct { int used, registered[24]; Instance instances[MAX_INSTANCES+1]; } Context;
-typedef struct { int used, context, canceled; } Batch;
+typedef struct {
+    int registered[24];
+    pthread_t worker;
+    uint16_t queue[MAX_BATCHES];
+    unsigned front, pending, clients;
+    int running, closing;
+    Instance instances[MAX_INSTANCES+1];
+} Context;
+enum { BATCH_FREE, BATCH_QUEUED, BATCH_RUNNING, BATCH_DONE, BATCH_CANCELLED };
+typedef struct {
+    unsigned context, state, generation;
+    uint32_t handle, size;
+    unsigned char *commands;
+    int waiter, cancel;
+    unsigned char small_commands[INLINE_BATCH_BYTES];
+} Batch;
 
-static pthread_mutex_t lock=PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
+/* LibAtrac9 regenerates shared Huffman and MDCT tables at decoder init.
+ * Readers may decode in parallel, but must finish before any table rebuild. */
+static pthread_rwlock_t atrac_tables=PTHREAD_RWLOCK_INITIALIZER;
 static Context *contexts[MAX_CONTEXTS+1];
 static Batch batches[MAX_BATCHES];
-static size_t jobs_run, frames_decoded, batches_run;
+static atomic_size_t jobs_run, atrac_frames, mp3_frames, batches_run, decode_failures;
 
 /* BB_AUDIO_TRACE=1: instance configurations and jobs that return a non-zero result;
    BB_AUDIO_TRACE=2: every job. */
-static int trace_left=-1, trace_all;
+static pthread_once_t trace_once=PTHREAD_ONCE_INIT;
+static atomic_int trace_left;
+static int trace_all;
+static void init_trace(void) {
+    const char *e=getenv("BB_AUDIO_TRACE");
+    trace_all=e && e[0]=='2';
+    atomic_store(&trace_left, e && (e[0]=='1' || trace_all) ? (trace_all ? 200000 : 400) : 0);
+}
 static int ajm_trace(void) {
-    if (trace_left<0) {
-        const char *e=getenv("BB_AUDIO_TRACE");
-        trace_all=e && e[0]=='2';
-        trace_left=e && (e[0]=='1' || trace_all) ? (trace_all ? 200000 : 400) : 0;
+    pthread_once(&trace_once, init_trace);
+    int remaining=atomic_load_explicit(&trace_left, memory_order_relaxed);
+    while (remaining>0) {
+        if (atomic_compare_exchange_weak_explicit(&trace_left,&remaining,remaining-1,
+                                                  memory_order_relaxed,memory_order_relaxed)) return 1;
     }
-    return trace_left>0 && trace_left--;
+    return 0;
 }
 static uint32_t ident(uint32_t word) { return word & 0x3f; }
 static uint32_t payload(uint32_t word) { return (word>>6) & 0xfffff; }
@@ -157,7 +192,9 @@ static ABI void *job_inline(void *buffer, const void *data, uint64_t size, const
 static void at9_reset(Instance *in) {
     if (in->handle) Atrac9ReleaseHandle(in->handle);
     in->handle=Atrac9GetHandle();
-    in->initialized = Atrac9InitDecoder(in->handle,in->config)==0;
+    pthread_rwlock_wrlock(&atrac_tables);
+    in->initialized = in->handle && Atrac9InitDecoder(in->handle,in->config)==0;
+    pthread_rwlock_unlock(&atrac_tables);
     if (in->initialized) Atrac9GetCodecInfo(in->handle,&in->info);
     in->frames=0; in->superframe_remain=(uint32_t)in->info.superframeSize;
     if (ajm_trace())
@@ -171,6 +208,12 @@ static void gapless_reset(Instance *in) {
     in->gapless.skipped_samples=0;
 }
 static int gapless_end(const Instance *in) { return in->gapless_init.total_samples && !in->gapless.total_samples; }
+static int at9_decode(Instance *in, const unsigned char *input, int16_t *pcm, int *used) {
+    pthread_rwlock_rdlock(&atrac_tables);
+    int status=Atrac9Decode(in->handle,input,pcm,used);
+    pthread_rwlock_unlock(&atrac_tables);
+    return status;
+}
 static uint32_t next_frame_bytes(const Instance *in) {
     uint32_t frame=(uint32_t)in->info.frameSamples;
     uint32_t skip=in->gapless.skip_samples<frame ? in->gapless.skip_samples : frame;
@@ -199,10 +242,12 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     int channels=in->info.channels, frame=in->info.frameSamples, used=0;
     int16_t pcm[256*8];
     if (frame*channels>(int)(sizeof(pcm)/sizeof(*pcm))) return RESULT_CODEC_ERROR|RESULT_FATAL;
-    int e=Atrac9Decode(in->handle,*input,pcm,&used);
+    int e=at9_decode(in,*input,pcm,&used);
     if (e) { *internal=e; return RESULT_CODEC_ERROR|RESULT_FATAL; }
+    if (used<=0 || (uint64_t)used>*input_size || (uint32_t)used>in->superframe_remain)
+        return RESULT_CODEC_ERROR|RESULT_FATAL;
     *input+=used; *input_size-=(uint64_t)used; in->superframe_remain-=(uint32_t)used;
-    ++frames_decoded;
+    atomic_fetch_add_explicit(&atrac_frames,1,memory_order_relaxed);
     uint32_t skip=0;
     if (in->gapless.skip_samples) {
         skip=in->gapless.skip_samples<(uint32_t)frame ? in->gapless.skip_samples : (uint32_t)frame;
@@ -219,7 +264,7 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
         int16_t v=pcm[(skip+s)*(uint32_t)channels+(uint32_t)c];
         size_t index=non_interleaved ? (size_t)c*samples+s : (size_t)s*(size_t)channels+(size_t)c;
         if (in->format==FORMAT_S16) memcpy(converted+index*2,&v,2);
-        else if (in->format==FORMAT_S32) { int32_t w=(int32_t)v<<16; memcpy(converted+index*4,&w,4); }
+        else if (in->format==FORMAT_S32) { int32_t w=(int32_t)v*65536; memcpy(converted+index*4,&w,4); }
         else { float f=(float)v/32768.0f; memcpy(converted+index*4,&f,4); }
     }
     output_write(out,converted,(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format));
@@ -233,7 +278,8 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     } else if (gapless_end(in)) {
         /* Drain the rest of the superframe so the next stream starts aligned. */
         while (in->frames%(uint32_t)in->info.framesInSuperframe && *input_size) {
-            if (Atrac9Decode(in->handle,*input,pcm,&used)) break;
+            if (*input_size<in->superframe_remain || at9_decode(in,*input,pcm,&used) ||
+                    used<=0 || (uint32_t)used>in->superframe_remain) break;
             *input+=used; *input_size-=(uint64_t)used; in->superframe_remain-=(uint32_t)used; ++in->frames;
         }
         uint64_t skip_bytes=in->superframe_remain<*input_size ? in->superframe_remain : *input_size;
@@ -242,22 +288,30 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     }
     return 0;
 }
-static void parse_riff(Instance *in, const unsigned char **input, uint64_t *size) {
+static int parse_riff(Instance *in, const unsigned char **input, uint64_t *size) {
+    if (*size<12) return 0;
     const unsigned char *p=*input, *end=p+*size;
     p+=12;
-    while (p+8<=end) {
+    while (end-p>=8) {
         uint32_t tag, length; memcpy(&tag,p,4); memcpy(&length,p+4,4); p+=8;
-        if (tag==0x61746164) break;                                   /* "data" */
-        if (tag==0x20746d66 && length>=52 && p+52<=end) {             /* "fmt " */
+        if (tag==0x61746164) {                                      /* "data" may arrive in pieces */
+            uint64_t available=(uint64_t)(end-p);
+            *size=available<length ? available : length;
+            *input=p;
+            return 1;
+        }
+        uint64_t padded=(uint64_t)length+(length & 1u);
+        if (padded>(uint64_t)(end-p)) return 0;
+        if (tag==0x20746d66 && length>=52) {                         /* "fmt " */
             memcpy(in->config,p+44,4); at9_reset(in);
-        } else if (tag==0x74636166 && length>=12 && p+12<=end) {      /* "fact" */
+        } else if (tag==0x74636166 && length>=12) {                  /* "fact" */
             uint32_t total, delay; memcpy(&total,p,4); memcpy(&delay,p+4,4);
             in->gapless_init.total_samples=total; in->gapless_init.skip_samples=(uint16_t)delay;
             gapless_reset(in);
         }
-        p+=length;
+        p+=padded;
     }
-    *size-=(uint64_t)(p-*input); *input=p;
+    return 0;
 }
 
 /* ---- MP3 frame header parsing (tables as in the AJM library) ---- */
@@ -368,7 +422,7 @@ static uint32_t mp3_frame(Instance *in, const Mp3Frame *fr, const unsigned char 
     *input+=fr->frame_size; *input_size-=fr->frame_size;
     in->mp3_channels=fr->num_channels; in->mp3_rate=fr->sample_rate; in->mp3_bitrate=fr->bitrate;
     in->mp3_frame_samples=fr->samples_per_channel;
-    ++frames_decoded;
+    atomic_fetch_add_explicit(&mp3_frames,1,memory_order_relaxed);
     if (e<0 && e!=AVERROR(EAGAIN)) { *internal=e; return 0; } /* a damaged frame: skipped, as silence */
     for (;;) {
         e=avcodec_receive_frame(in->mp3,in->mp3_frame);
@@ -393,7 +447,7 @@ static uint32_t mp3_frame(Instance *in, const Mp3Frame *fr, const unsigned char 
             if (v>1.0f) v=1.0f; else if (v<-1.0f) v=-1.0f;
             size_t index=non_interleaved ? (size_t)c*samples+s : (size_t)s*(size_t)channels+(size_t)c;
             if (in->format==FORMAT_S16) { int16_t w=(int16_t)(v*32767.0f); memcpy(converted+index*2,&w,2); }
-            else if (in->format==FORMAT_S32) { int32_t w=(int32_t)(v*2147483647.0f); memcpy(converted+index*4,&w,4); }
+            else if (in->format==FORMAT_S32) { int32_t w=(int32_t)((double)v*2147483647.0); memcpy(converted+index*4,&w,4); }
             else memcpy(converted+index*4,&v,4);
         }
         output_write(out,converted,(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format));
@@ -414,24 +468,40 @@ typedef struct {
 static int parse_job(const unsigned char *p, uint32_t size, Job *job) {
     memset(job,0,sizeof(*job));
     for (const unsigned char *end=p+size; p<end;) {
+        if (end-p<8) return -1;
         uint32_t word; memcpy(&word,p,4);
-        switch (ident(word)) {
-        case IDENT_CONTROL_FLAGS: case IDENT_RUN_FLAGS: {
+        uint32_t type=ident(word);
+        if (type==IDENT_CONTROL_FLAGS || type==IDENT_RUN_FLAGS) {
             Chunk c; memcpy(&c,p,8);
-            job->flags=((uint64_t)payload(c.word)<<32)|c.size; job->have_flags=1; p+=8; break;
+            job->flags=((uint64_t)payload(c.word)<<32)|c.size;
+            job->have_flags=1;
+            p+=8;
+            continue;
         }
-        case IDENT_INPUT_RUN: if (job->input_count==16) return -1; memcpy(&job->inputs[job->input_count++],p,16); p+=16; break;
-        case IDENT_OUTPUT_RUN: if (job->output_count==16) return -1; memcpy(&job->outputs[job->output_count++],p,16); p+=16; break;
-        case IDENT_INPUT_CONTROL: memcpy(&job->input_control,p,16); p+=16; break;
-        case IDENT_OUTPUT_CONTROL: memcpy(&job->output_control,p,16); p+=16; break;
-        case IDENT_RETURN_ADDRESS: p+=16; break;
+        if (end-p<16) return -1;
+        ChunkBuffer chunk;
+        memcpy(&chunk,p,sizeof(chunk));
+        if (chunk.size && !chunk.address) return -1;
+        switch (type) {
+        case IDENT_INPUT_RUN:
+            if (job->input_count==16) return -1;
+            job->inputs[job->input_count++]=chunk;
+            break;
+        case IDENT_OUTPUT_RUN:
+            if (job->output_count==16) return -1;
+            job->outputs[job->output_count++]=chunk;
+            break;
+        case IDENT_INPUT_CONTROL: job->input_control=chunk; break;
+        case IDENT_OUTPUT_CONTROL: job->output_control=chunk; break;
+        case IDENT_RETURN_ADDRESS: break;
         default: return -1;
         }
+        p+=sizeof(chunk);
     }
     return job->have_flags ? 0 : -1;
 }
 static void run_job(Context *ctx, uint32_t id, Job *job) {
-    ++jobs_run;
+    atomic_fetch_add_explicit(&jobs_run,1,memory_order_relaxed);
     unsigned char *side=job->output_control.size ? job->output_control.address : NULL;
     unsigned char *side_end=side ? side+job->output_control.size : NULL;
     SidebandResult *result=NULL;
@@ -477,6 +547,11 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     if (job->input_count==1) input=job->inputs[0].address;
     else if (job->input_count>1) {
         joined=malloc(in_size ? in_size : 1);
+        if (!joined) {
+            if (result) result->result=(int32_t)(RESULT_FATAL|RESULT_CODEC_ERROR);
+            atomic_fetch_add_explicit(&decode_failures,1,memory_order_relaxed);
+            return;
+        }
         uint64_t at=0;
         for (int i=0;i<job->input_count;++i) { memcpy(joined+at,job->inputs[i].address,job->inputs[i].size); at+=job->inputs[i].size; }
         input=joined;
@@ -515,7 +590,10 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
            Uncharted decodes each sound effect to its end in one go and dropped every effect
            whose last job reported partial input (engine noise, gunfire, menu clicks). */
         if (gapless_end(in) && frames) break;
-        if ((in->codec_flags & 1) && in_size>=4 && !memcmp(input,"RIFF",4)) { parse_riff(in,&input,&in_size); in->total_samples=0; }
+        if ((in->codec_flags & 1) && in_size>=4 && !memcmp(input,"RIFF",4)) {
+            if (!parse_riff(in,&input,&in_size)) { flags_result|=RESULT_PARTIAL_INPUT; break; }
+            in->total_samples=0;
+        }
         if (!in->initialized) { flags_result|=RESULT_NOT_INITIALIZED; break; }
         /* A full output after decoded frames ends the job normally (as on the PS4, and in
            shadPS4's Ajm): the error is only for an output too small for the first frame.
@@ -533,6 +611,9 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
         if (!RUN_MULTIPLE_FRAMES(f)) break;
     }
     free(joined);
+    if (flags_result & (RESULT_CODEC_ERROR | RESULT_FATAL))
+        atomic_fetch_add_explicit(&decode_failures,1,memory_order_relaxed);
+    pthread_once(&trace_once, init_trace);
     if ((flags_result || trace_all) && ajm_trace())
         printf("Audio trace: Ajm job instance %u flags %#llx -> result %#x internal %d; input %llu/%llu used, output %llu/%llu written, frames %u\n",
                id,(unsigned long long)f,flags_result,internal,(unsigned long long)(in_start-in_size),(unsigned long long)in_start,
@@ -571,15 +652,96 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     }
 }
 
+/* ---- Batch scheduling ---- */
+static int32_t batch_commands(Context *context, const unsigned char *commands, uint32_t size,
+                              const unsigned char *guest, BatchError *error) {
+    uint32_t offset=0;
+    while (offset<size) {
+        Chunk chunk;
+        memcpy(&chunk,commands+offset,sizeof(chunk));
+        uint32_t remaining=size-offset-(uint32_t)sizeof(chunk);
+        if (chunk.size>remaining || (chunk.size & 7)) break;
+        if (ident(chunk.word)!=IDENT_INLINE) {
+            Job job;
+            if (ident(chunk.word)!=IDENT_JOB ||
+                    parse_job(commands+offset+sizeof(chunk),chunk.size,&job)) break;
+            if (context) run_job(context,payload(chunk.word),&job);
+        }
+        offset+=(uint32_t)sizeof(chunk)+chunk.size;
+    }
+    if (offset==size) return 0;
+    if (error) *error=(BatchError){ .error_code=ERR_MALFORMED_BATCH,
+                                    .job_address=guest+offset, .command_offset=offset };
+    return ERR_MALFORMED_BATCH;
+}
+
+static void *decode_batches(void *arg) {
+    Context *context=arg;
+    pthread_mutex_lock(&lock);
+    for (;;) {
+        while (!context->pending && !context->closing) pthread_cond_wait(&changed,&lock);
+        if (!context->pending) break;
+        unsigned slot=context->queue[context->front];
+        context->front=(context->front+1)%MAX_BATCHES;
+        --context->pending;
+        Batch *batch=&batches[slot];
+        unsigned char *commands=batch->commands;
+        uint32_t size=batch->size;
+        int cancel=batch->cancel;
+        context->running=1;
+        batch->state=BATCH_RUNNING;
+        pthread_mutex_unlock(&lock);
+        if (!cancel) batch_commands(context,commands,size,commands,NULL);
+        if (size>INLINE_BATCH_BYTES) free(commands);
+        pthread_mutex_lock(&lock);
+        context->running=0;
+        batch->commands=NULL;
+        batch->state=cancel ? BATCH_CANCELLED : BATCH_DONE;
+        pthread_cond_broadcast(&changed);
+    }
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
 /* ---- API ---- */
-static Context *context(uint32_t id) { return id && id<=MAX_CONTEXTS ? contexts[id] : NULL; }
+static Context *context(uint32_t id) {
+    Context *found=id && id<=MAX_CONTEXTS ? contexts[id] : NULL;
+    return found && !found->closing ? found : NULL;
+}
+
+/* The worker is the sole user of the decoder state while any batch is active.
+ * Pin the context while waiting, since Finalize can run concurrently. */
+static Context *idle_context(uint32_t id) {
+    Context *found=context(id);
+    if (!found) return NULL;
+    ++found->clients;
+    while (!found->closing && (found->pending || found->running)) pthread_cond_wait(&changed,&lock);
+    --found->clients;
+    if (!found->closing) return found;
+    pthread_cond_broadcast(&changed);
+    return NULL;
+}
+
+static Batch *find_batch(uint32_t id, uint32_t token) {
+    uint32_t slot=token & UINT32_C(0x1ff);
+    if (!slot || slot>MAX_BATCHES) return NULL;
+    Batch *batch=&batches[slot-1];
+    return batch->state!=BATCH_FREE && batch->context==id && batch->handle==token ? batch : NULL;
+}
+
 static ABI int32_t ajm_initialize(int64_t reserved, uint32_t *out) {
     if (!out || reserved) return ERR_INVALID_PARAMETER;
     pthread_mutex_lock(&lock);
     for (uint32_t i=1;i<=MAX_CONTEXTS;++i) if (!contexts[i]) {
-        contexts[i]=calloc(1,sizeof(Context));
+        Context *created=calloc(1,sizeof(*created));
+        if (!created) { pthread_mutex_unlock(&lock); return ERR_OUT_OF_MEMORY; }
+        if (pthread_create(&created->worker,NULL,decode_batches,created)) {
+            free(created);
+            pthread_mutex_unlock(&lock);
+            return ERR_OUT_OF_RESOURCES;
+        }
+        contexts[i]=created;
         pthread_mutex_unlock(&lock);
-        if (!contexts[i]) return ERR_OUT_OF_RESOURCES;
         *out=i; puts("Runtime: Ajm context initialized (ATRAC9 via LibAtrac9)");
         return 0;
     }
@@ -590,11 +752,21 @@ static ABI int32_t ajm_finalize(uint32_t id) {
     pthread_mutex_lock(&lock);
     Context *c=context(id);
     if (!c) { pthread_mutex_unlock(&lock); return ERR_INVALID_CONTEXT; }
+    c->closing=1;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+    pthread_join(c->worker,NULL);
     for (int i=0;i<=MAX_INSTANCES;++i) {
         if (c->instances[i].handle) Atrac9ReleaseHandle(c->instances[i].handle);
         mp3_release(&c->instances[i]);
     }
-    free(c); contexts[id]=NULL;
+    pthread_mutex_lock(&lock);
+    while (c->clients) pthread_cond_wait(&changed,&lock);
+    for (int i=0;i<MAX_BATCHES;++i)
+        if (batches[i].context==id) batches[i].state=BATCH_FREE;
+    free(c);
+    contexts[id]=NULL;
+    pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -623,7 +795,7 @@ static ABI int32_t ajm_instance_create(uint32_t id, uint32_t codec, uint64_t fla
     if (codec>1) { fprintf(stderr,"Ajm codec %u (0=MP3, 2=AAC) is not implemented; returning an error\n",codec); return ERR_INVALID_PARAMETER; }
     if (ajm_trace()) printf("Audio trace: Ajm instance create codec %u flags %#llx\n",codec,(unsigned long long)flags);
     pthread_mutex_lock(&lock);
-    Context *c=context(id);
+    Context *c=idle_context(id);
     int32_t r=!c ? ERR_INVALID_CONTEXT : !c->registered[codec] ? ERR_NOT_REGISTERED : ERR_OUT_OF_RESOURCES;
     if (c && c->registered[codec]) for (uint32_t i=1;i<=MAX_INSTANCES;++i) if (!c->instances[i].used) {
         Instance *in=&c->instances[i];
@@ -638,7 +810,7 @@ static ABI int32_t ajm_instance_create(uint32_t id, uint32_t codec, uint64_t fla
 }
 static ABI int32_t ajm_instance_destroy(uint32_t id, uint32_t instance) {
     pthread_mutex_lock(&lock);
-    Context *c=context(id);
+    Context *c=idle_context(id);
     Instance *in=c ? &c->instances[instance & MAX_INSTANCES] : NULL;
     int32_t r=!c ? ERR_INVALID_CONTEXT : !(instance & MAX_INSTANCES) || !in->used ? ERR_INVALID_INSTANCE : 0;
     if (!r) { if (in->handle) Atrac9ReleaseHandle(in->handle); mp3_release(in); memset(in,0,sizeof(*in)); }
@@ -650,47 +822,97 @@ static ABI int32_t ajm_batch_start(uint32_t id, unsigned char *buffer, uint32_t 
                                    BatchError *error, uint32_t *out) {
     (void)priority;
     if (size & 7) return ERR_MALFORMED_BATCH;
+    if (!out || (!buffer && size)) return ERR_INVALID_PARAMETER;
+    if (size>MAX_BATCH_BYTES) return ERR_BUFFER_TOO_BIG;
+    /* The command list can be reused after Start. Input buffers, inline data
+     * referenced by address, PCM and sidebands remain owned by the guest until Wait. */
+    unsigned char *copy=NULL;
+    if (size>INLINE_BATCH_BYTES) {
+        copy=malloc(size);
+        if (!copy) return ERR_OUT_OF_MEMORY;
+        memcpy(copy,buffer,size);
+    }
+    int32_t validation=batch_commands(NULL,copy ? copy : buffer,size,buffer,error);
+    if (validation) { free(copy); return validation; }
     pthread_mutex_lock(&lock);
     Context *c=context(id);
-    if (!c) { pthread_mutex_unlock(&lock); return ERR_INVALID_CONTEXT; }
+    if (!c) { pthread_mutex_unlock(&lock); free(copy); return ERR_INVALID_CONTEXT; }
     int slot=-1;
-    for (int i=0;i<MAX_BATCHES;++i) if (!batches[i].used) { slot=i; break; }
-    if (slot<0) { pthread_mutex_unlock(&lock); return ERR_OUT_OF_RESOURCES; }
-    for (unsigned char *p=buffer, *end=buffer+size; p<end;) {
-        Chunk chunk; memcpy(&chunk,p,8);
-        unsigned char *body=p+8;
-        p=body+chunk.size;
-        if (ident(chunk.word)==IDENT_INLINE) continue;
-        Job job;
-        if (ident(chunk.word)!=IDENT_JOB || p>end || parse_job(body,chunk.size,&job)) {
-            if (error) { error->error_code=ERR_MALFORMED_BATCH; error->job_address=body-8; error->command_offset=(uint32_t)(body-8-buffer); error->job_return_address=NULL; }
-            pthread_mutex_unlock(&lock);
-            return ERR_MALFORMED_BATCH;
-        }
-        run_job(c,payload(chunk.word),&job);
+    for (int i=0;i<MAX_BATCHES;++i) if (batches[i].state==BATCH_FREE) { slot=i; break; }
+    if (slot<0) { pthread_mutex_unlock(&lock); free(copy); return ERR_OUT_OF_RESOURCES; }
+    Batch *entry=&batches[slot];
+    entry->generation=(entry->generation+1) & UINT32_C(0x3fffff);
+    uint32_t token=(entry->generation<<9) | (uint32_t)(slot+1);
+    entry->context=id;
+    entry->state=size ? BATCH_QUEUED : BATCH_DONE;
+    entry->handle=token;
+    entry->size=size;
+    entry->waiter=0;
+    entry->cancel=0;
+    if (!copy && size) {
+        copy=entry->small_commands;
+        memcpy(copy,buffer,size);
     }
-    batches[slot]=(Batch){1,(int)id,0};
-    ++batches_run;
-    *out=(uint32_t)slot+1;
+    entry->commands=copy;
+    if (size) {
+        c->queue[(c->front+c->pending)%MAX_BATCHES]=(uint16_t)slot;
+        ++c->pending;
+        pthread_cond_broadcast(&changed);
+    }
+    atomic_fetch_add_explicit(&batches_run,1,memory_order_relaxed);
+    *out=token;
     pthread_mutex_unlock(&lock);
     return 0;
 }
 static ABI int32_t ajm_batch_wait(uint32_t id, uint32_t batch, uint32_t timeout, BatchError *error) {
-    (void)timeout; (void)error;
+    (void)error;
+    struct timespec deadline={0};
+    if (timeout!=UINT32_MAX && timeout) {
+        timespec_get(&deadline,TIME_UTC);
+        uint64_t ns=(uint64_t)deadline.tv_nsec+(uint64_t)timeout*1000000;
+        deadline.tv_sec+=(time_t)(ns/1000000000);
+        deadline.tv_nsec=(long)(ns%1000000000);
+    }
     pthread_mutex_lock(&lock);
-    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !batch || batch>MAX_BATCHES || !batches[batch-1].used ? ERR_INVALID_BATCH : 0;
-    if (!r) { if (batches[batch-1].canceled) r=ERR_CANCELLED; batches[batch-1].used=0; }
+    Batch *entry=find_batch(id,batch);
+    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !entry ? ERR_INVALID_BATCH : entry->waiter ? ERR_BUSY : 0;
+    if (!r) {
+        entry->waiter=1;
+        while (entry->state==BATCH_QUEUED || entry->state==BATCH_RUNNING) {
+            if (!timeout) { r=ERR_IN_PROGRESS; break; }
+            int waited=timeout==UINT32_MAX ? pthread_cond_wait(&changed,&lock) :
+                                           pthread_cond_timedwait(&changed,&lock,&deadline);
+            entry=find_batch(id,batch);
+            if (!entry) { r=ERR_INVALID_BATCH; break; }
+            if (waited==ETIMEDOUT && entry->state<BATCH_DONE) { r=ERR_IN_PROGRESS; break; }
+        }
+        if (entry) {
+            entry->waiter=0;
+            if (!r) {
+                if (entry->state==BATCH_CANCELLED) r=ERR_CANCELLED;
+                entry->state=BATCH_FREE;
+            }
+        }
+    }
     pthread_mutex_unlock(&lock);
     return r;
 }
 static ABI int32_t ajm_batch_cancel(uint32_t id, uint32_t batch) {
     pthread_mutex_lock(&lock);
-    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !batch || batch>MAX_BATCHES || !batches[batch-1].used ? ERR_INVALID_BATCH : 0;
+    Batch *entry=find_batch(id,batch);
+    int32_t r=!context(id) ? ERR_INVALID_CONTEXT : !entry ? ERR_INVALID_BATCH : 0;
+    if (!r && entry->state==BATCH_QUEUED) entry->cancel=1;
     pthread_mutex_unlock(&lock);
-    return r; /* already processed at submission: nothing to cancel */
+    return r;
 }
 static ABI int32_t ajm_error_dump(void) { return 0; }
-static ABI int32_t ajm_memory_register(uint32_t id, void *p, uint64_t pages) { (void)p; (void)pages; return context(id) ? 0 : ERR_INVALID_CONTEXT; }
+static ABI int32_t ajm_memory_register(uint32_t id, void *p, uint64_t pages) {
+    (void)p; (void)pages;
+    pthread_mutex_lock(&lock);
+    int32_t r=context(id) ? 0 : ERR_INVALID_CONTEXT;
+    pthread_mutex_unlock(&lock);
+    return r;
+}
 
 static const RuntimeExport exports[]={
     {"sceAjmInitialize",ajm_initialize}, {"sceAjmFinalize",ajm_finalize},
@@ -705,5 +927,7 @@ static const RuntimeExport exports[]={
 };
 uintptr_t runtime_ajm_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_ajm_report(void) {
-    printf("Runtime: Ajm batches=%zu, jobs=%zu, ATRAC9 frames decoded=%zu\n",batches_run,jobs_run,frames_decoded);
+    printf("Runtime: Ajm batches=%zu, jobs=%zu, ATRAC9 frames decoded=%zu, MP3 frames decoded=%zu, failures=%zu\n",
+           atomic_load(&batches_run),atomic_load(&jobs_run),atomic_load(&atrac_frames),atomic_load(&mp3_frames),
+           atomic_load(&decode_failures));
 }
