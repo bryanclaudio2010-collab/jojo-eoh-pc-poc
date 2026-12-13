@@ -78,6 +78,18 @@ O AudioOut mantém `BB_AUDIO=none` para testes sem dispositivo e os formatos exi
 - A saída SDL dummy recuperou a inicialização após falha provocada. No Windows, o teste WASAPI abriu, consumiu PCM, encerrou e reabriu a saída em F32 estéreo a 48 kHz, com quantum de 480 frames. Esse teste mediu entrega ao endpoint.
 - A suíte existente de preparação e vinculação do EBOOT passou em 18 testes.
 
+### Validação no jogo
+
+A primeira sessão automatizada a 60 FPS ficou no carregamento com o Iggy. Ela usava um save de teste anterior e chamava `run.py` sem a identidade local usada pelo launcher. A segunda sessão usou um save novo e `BB_OFFLINE_NPID=1`, passou pela tela inicial e chegou ao menu de história. Como as duas condições mudaram juntas, esse teste não isolou a causa do bloqueio.
+
+Na segunda sessão, 34 amostras completas da telemetria registraram zero underruns, frames ausentes, descartes e erros de escrita. Até a última amostra, o endpoint recebeu 8.944.800 frames. A maior fila observada entre as portas foi de 1.056 frames e o maior pico registrado do callback foi 0,065 ms. Após os dez primeiros segundos, as janelas de medição ficaram entre 59,99 e 60,01 atualizações por segundo.
+
+Os contadores verificam a entrega ao WASAPI. Depois de receber a build, o usuário confirmou a correção do bug de áudio que havia relatado. A sessão automatizada descrita aqui cobriu a inicialização e o menu a 60 FPS. A comparação automatizada em combate a 30 FPS segue pendente.
+
+### Build portátil entregue
+
+A pasta contém `PS4Port.exe`, `Play PS4Port.exe`, o runtime e suas DLLs. O launcher em português foi aberto e iniciou o jogo a partir da própria pasta empacotada. O log dessa execução confirmou o perfil de 60 FPS e a saída WASAPI. Um teste isolado confirmou que `Play PS4Port.exe` chama o launcher adjacente com `--play`, encaminha argumentos e devolve o código de saída do processo filho. A configuração portátil aponta para o dump local CUSA04909 e mantém os saves da build na sua própria pasta.
+
 ### Arquivos
 
 - Substituído internamente `src/runtime_audio.c`, mantendo a resolução de AudioOut e adicionando o import de ganho do alto-falante do controle.
